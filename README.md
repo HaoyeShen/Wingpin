@@ -2,7 +2,7 @@
 
 **Wingpin（WPin）** 是面向 **macOS（Apple Silicon，macOS 14 及以上）** 与 **Windows x64** 的原生桌面助手，不再仅面向 Apple Silicon Mac。输入任务、按住快捷键说话，或从 MCP 客户端发出指令。你选择共享的应用或显示器，Wingpin 观察当前画面、执行动作，再用新画面核对结果。
 
-- **Windows x64（安装包 · `1.3.23.27` / R27）**：**[下载 Setup EXE（6.5 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r27/Wingpin-1.3.23.27-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r27/Wingpin-1.3.23.27-Setup-x64.exe.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23-windows-r27)　[Windows 源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
+- **Windows x64（安装包 · `1.3.23.28` / R28）**：**[下载 Setup EXE（7.8 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r28/Wingpin-1.3.23.28-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r28/Wingpin-1.3.23.28-Setup-x64.exe.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23-windows-r28)　[Windows 源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
 - **macOS（Apple Silicon · 构建 27）**：**[下载 DMG（22.6 MB）](https://raw.githubusercontent.com/HaoyeShen/Wingpin/3543db9102a2942e17e60c34beecb3148816e8b1/v1.3.23/Wingpin-1.3.23-macOS-arm64.dmg)**　[SHA-256 校验文件](https://raw.githubusercontent.com/HaoyeShen/Wingpin/3543db9102a2942e17e60c34beecb3148816e8b1/v1.3.23/Wingpin-1.3.23-macOS-arm64.dmg.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23)
 
 macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视觉通道；Windows x64 端采用自研 `WPinGfx`、Win32/UIA 原生客户端、WebRTC 与同一套 C++20 后端。两端运行时均无需 Python。
@@ -60,12 +60,12 @@ shasum -a 256 -c Wingpin-1.3.23-macOS-arm64.dmg.sha256
 
 </details>
 
-### Windows x64（安装包 · `1.3.23.27` / R27）
+### Windows x64（安装包 · `1.3.23.28` / R28）
 
-1. 下载 [Wingpin-1.3.23.27-Setup-x64.exe](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r27/Wingpin-1.3.23.27-Setup-x64.exe) 与 `.sha256` 文件并核对校验值（`74c2ac3d9b888f6bc7aed7dc0a91f98de1c85e3f01d1f67547c378c30acce8be`）：
+1. 下载 [Wingpin-1.3.23.28-Setup-x64.exe](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r28/Wingpin-1.3.23.28-Setup-x64.exe) 与 `.sha256` 文件并核对校验值（`0d7ddb0b38d198e8a0a0d616d8475e29c7d6b1594a2859570689a160a5d9560a`）：
 
 ```powershell
-Get-FileHash .\Wingpin-1.3.23.27-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\Wingpin-1.3.23.28-Setup-x64.exe -Algorithm SHA256
 ```
 
 2. 双击运行原生安装向导（默认安装至 `%LOCALAPPDATA%\Programs\Wingpin`，无需管理员权限，自动保留原有配置与 API 密钥，支持在「应用与功能」中卸载）。安装包暂未经过代码签名，Windows SmartScreen 可能会提示，请先核对来源与校验值。连按两次 `Esc` 可全局急停。
