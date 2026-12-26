@@ -1,5 +1,9 @@
 #include "wpin_h264.hpp"
 
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+#include "wpin_x264.hpp"
+#endif
+
 #ifdef _WIN32
 
 #include <windows.h>
@@ -10,6 +14,11 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <wrl/client.h>
+
+#if defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+#include <emmintrin.h>
+#define WPIN_H264_SSE2 1
+#endif
 
 #include <algorithm>
 #include <array>
@@ -44,6 +53,8 @@ constexpr GUID kLowLatency = codec_guid(STATIC_CODECAPI_AVLowLatencyMode);
 constexpr GUID kForceKeyframe = codec_guid(STATIC_CODECAPI_AVEncVideoForceKeyFrame);
 constexpr GUID kBFrames = codec_guid(STATIC_CODECAPI_AVEncMPVDefaultBPictureCount);
 constexpr GUID kGop = codec_guid(STATIC_CODECAPI_AVEncMPVGOPSize);
+constexpr GUID kQualityVsSpeed = codec_guid(STATIC_CODECAPI_AVEncCommonQualityVsSpeed);
+constexpr GUID kWorkerThreads = codec_guid(STATIC_CODECAPI_AVEncNumWorkerThreads);
 
 bool dimensions_valid(int width, int height) {
     return width >= 16 && height >= 16 && !(width & 1) && !(height & 1) &&
@@ -147,6 +158,18 @@ HRESULT media_type(ComPtr<IMFMediaType>& type, const GUID& subtype, int width, i
     return hr;
 }
 
+bool is_single_stream_sync_transform(IMFTransform& transform) {
+    DWORD inputs = 0, outputs = 0;
+    if (transform.GetStreamCount(&inputs, &outputs) != S_OK || inputs != 1 || outputs != 1) return false;
+    ComPtr<IMFAttributes> attrs;
+    const auto hr = transform.GetAttributes(attrs.GetAddressOf());
+    if (hr == E_NOTIMPL) return true;
+    if (hr != S_OK || !attrs) return false;
+    UINT32 asynchronous = 0;
+    const auto lookup = attrs->GetUINT32(MF_TRANSFORM_ASYNC, &asynchronous);
+    return lookup == MF_E_ATTRIBUTENOTFOUND || (lookup == S_OK && asynchronous == 0);
+}
+
 HRESULT input_sample(IMFTransform& mft, Bytes bytes, int64_t ticks, int64_t duration, ComPtr<IMFSample>& sample) {
     MFT_INPUT_STREAM_INFO desc{};
     HRESULT hr = mft.GetInputStreamInfo(0, &desc);
@@ -169,7 +192,9 @@ HRESULT input_sample(IMFTransform& mft, Bytes bytes, int64_t ticks, int64_t dura
     return hr;
 }
 
-HRESULT output_sample(IMFTransform& mft, DWORD reserve, ComPtr<IMFSample>& sample) {
+HRESULT output_sample(IMFTransform& mft, DWORD reserve, ComPtr<IMFSample>& sample,
+                      bool* clean_sample = nullptr) {
+    if (clean_sample) *clean_sample = false;
     MFT_OUTPUT_STREAM_INFO desc{};
     HRESULT hr = mft.GetOutputStreamInfo(0, &desc);
     if (FAILED(hr)) return hr;
@@ -187,10 +212,13 @@ HRESULT output_sample(IMFTransform& mft, DWORD reserve, ComPtr<IMFSample>& sampl
     DWORD status = 0;
     data.pSample = sample.Get();
     hr = mft.ProcessOutput(0, 1, &data, &status);
+    const bool returned_events = data.pEvents != nullptr;
     if (data.pEvents) data.pEvents->Release();
     if (data.pSample != sample.Get()) sample.Attach(data.pSample);
     if (FAILED(hr)) return hr;
     if (data.dwStatus == MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) sample.Reset();
+    if (clean_sample)
+        *clean_sample = hr == S_OK && sample && data.dwStatus == 0 && status == 0 && !returned_events;
     return S_OK;
 }
 
@@ -202,6 +230,11 @@ public:
         HRESULT hr = sample.ConvertToContiguousBuffer(buffer.GetAddressOf());
         if (SUCCEEDED(hr)) hr = buffer->Lock(&data, nullptr, &length);
         return hr;
+    }
+
+    HRESULT open(const ComPtr<IMFMediaBuffer>& media) {
+        buffer = media;
+        return buffer->Lock(&data, nullptr, &length);
     }
 
     Bytes bytes() const { return {data, length}; }
@@ -216,6 +249,53 @@ uint8_t clamp_byte(int value) {
     return static_cast<uint8_t>(std::clamp(value, 0, 255));
 }
 
+#ifdef WPIN_H264_SSE2
+__m128i bgra_luma4_sse2(__m128i low, __m128i high) {
+    const auto weights = _mm_setr_epi16(25, 129, 66, 0, 25, 129, 66, 0);
+    const auto lo_pairs = _mm_madd_epi16(low, weights);
+    const auto hi_pairs = _mm_madd_epi16(high, weights);
+    const auto lo = _mm_add_epi32(lo_pairs, _mm_srli_si128(lo_pairs, 4));
+    const auto hi = _mm_add_epi32(hi_pairs, _mm_srli_si128(hi_pairs, 4));
+    const auto luma = _mm_unpacklo_epi64(_mm_shuffle_epi32(lo, _MM_SHUFFLE(2, 0, 2, 0)),
+                                        _mm_shuffle_epi32(hi, _MM_SHUFFLE(2, 0, 2, 0)));
+    return _mm_srli_epi32(_mm_add_epi32(luma, _mm_set1_epi32((16 << 8) + 128)), 8);
+}
+
+void store_four_bytes_sse2(uint8_t* output, __m128i packed) {
+    const auto bytes = static_cast<uint32_t>(_mm_cvtsi128_si32(packed));
+    std::memcpy(output, &bytes, sizeof(bytes));
+}
+
+void bgra_block_to_nv12_sse2(const uint8_t* top, const uint8_t* bottom,
+                            uint8_t* top_y, uint8_t* bottom_y, uint8_t* uv) {
+    const auto zero = _mm_setzero_si128();
+    const auto top_pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(top));
+    const auto bottom_pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bottom));
+    const auto top_low = _mm_unpacklo_epi8(top_pixels, zero);
+    const auto top_high = _mm_unpackhi_epi8(top_pixels, zero);
+    const auto bottom_low = _mm_unpacklo_epi8(bottom_pixels, zero);
+    const auto bottom_high = _mm_unpackhi_epi8(bottom_pixels, zero);
+    const auto luma = _mm_packs_epi32(bgra_luma4_sse2(top_low, top_high), bgra_luma4_sse2(bottom_low, bottom_high));
+    const auto packed_y = _mm_packus_epi16(luma, zero);
+    store_four_bytes_sse2(top_y, packed_y);
+    store_four_bytes_sse2(bottom_y, _mm_srli_si128(packed_y, 4));
+
+    const auto left = _mm_add_epi16(top_low, bottom_low);
+    const auto right = _mm_add_epi16(top_high, bottom_high);
+    const auto sums = _mm_unpacklo_epi64(_mm_add_epi16(left, _mm_srli_si128(left, 8)),
+                                        _mm_add_epi16(right, _mm_srli_si128(right, 8)));
+    // Average the four pixels once, retaining the scalar (+2) rounding before the color matrix.
+    const auto average = _mm_srli_epi16(_mm_add_epi16(sums, _mm_set1_epi16(2)), 2);
+    const auto u_pairs = _mm_madd_epi16(average, _mm_setr_epi16(112, -74, -38, 0, 112, -74, -38, 0));
+    const auto v_pairs = _mm_madd_epi16(average, _mm_setr_epi16(-18, -94, 112, 0, -18, -94, 112, 0));
+    const auto u = _mm_add_epi32(u_pairs, _mm_srli_si128(u_pairs, 4));
+    const auto v = _mm_add_epi32(v_pairs, _mm_srli_si128(v_pairs, 4));
+    const auto chroma = _mm_unpacklo_epi64(_mm_unpacklo_epi32(u, v), _mm_unpackhi_epi32(u, v));
+    const auto rounded = _mm_srai_epi32(_mm_add_epi32(chroma, _mm_set1_epi32((128 << 8) + 128)), 8);
+    store_four_bytes_sse2(uv, _mm_packus_epi16(_mm_packs_epi32(rounded, zero), zero));
+}
+#endif
+
 void nv12_from_bgra(Bytes bgra, int width, int height, std::vector<uint8_t>& nv12) {
     const size_t luma_size = static_cast<size_t>(width) * height;
     nv12.resize(luma_size + luma_size / 2);
@@ -223,7 +303,15 @@ void nv12_from_bgra(Bytes bgra, int width, int height, std::vector<uint8_t>& nv1
     auto* uv_plane = y_plane + luma_size;
     for (int y = 0; y < height; y += 2) {
         const auto row = static_cast<size_t>(y) * width;
-        for (int x = 0; x < width; x += 2) {
+        int x = 0;
+#ifdef WPIN_H264_SSE2
+        for (; x + 4 <= width; x += 4) {
+            const size_t p = row + x;
+            bgra_block_to_nv12_sse2(bgra.data() + p * 4, bgra.data() + (p + width) * 4,
+                                    y_plane + p, y_plane + p + width, uv_plane + row / 2 + x);
+        }
+#endif
+        for (; x < width; x += 2) {
             const size_t p = row + x;
             const auto y_value = [&](size_t i) {
                 const auto* pixel = bgra.data() + i * 4;
@@ -287,6 +375,78 @@ struct Layout {
     int width = 0, height = 0, x = 0, y = 0;
     bool operator==(const Layout&) const = default;
 };
+
+#ifdef WPIN_H264_SSE2
+__m128i nv12_channel_sse2(__m128i low_luma, __m128i high_luma, __m128i chroma) {
+    const auto low = _mm_add_epi32(low_luma, _mm_unpacklo_epi32(chroma, chroma));
+    const auto high = _mm_add_epi32(high_luma, _mm_unpackhi_epi32(chroma, chroma));
+    const auto shifted = _mm_packs_epi32(_mm_srai_epi32(low, 8), _mm_srai_epi32(high, 8));
+    return _mm_packus_epi16(shifted, _mm_setzero_si128());
+}
+
+void nv12_row8_to_bgra_sse2(const uint8_t* luma, uint8_t* bgra, __m128i blue, __m128i green, __m128i red) {
+    const auto zero = _mm_setzero_si128();
+    const auto loaded = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(luma));
+    const auto luma16 = _mm_unpacklo_epi8(_mm_subs_epu8(loaded, _mm_set1_epi8(16)), zero);
+    const auto scale = _mm_set1_epi32(298); // Pairs of 16-bit coefficients (298, 0).
+    const auto round = _mm_set1_epi32(128);
+    const auto low = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(luma16, zero), scale), round);
+    const auto high = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(luma16, zero), scale), round);
+    const auto b = nv12_channel_sse2(low, high, blue);
+    const auto g = nv12_channel_sse2(low, high, green);
+    const auto r = nv12_channel_sse2(low, high, red);
+    const auto bg = _mm_unpacklo_epi8(b, g);
+    const auto ra = _mm_unpacklo_epi8(r, _mm_set1_epi8(-1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(bgra), _mm_unpacklo_epi16(bg, ra));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(bgra + 16), _mm_unpackhi_epi16(bg, ra));
+}
+#endif
+
+void bgra_from_nv12(Bytes nv12, size_t pitch, const Layout& layout, int width, int height, uint8_t* bgra) {
+    const auto* luma_plane = nv12.data();
+    const auto* chroma_plane = luma_plane + pitch * layout.height;
+    const size_t bgra_stride = static_cast<size_t>(width) * 4;
+    for (int y = 0; y < height; y += 2) {
+        const auto source_y = static_cast<size_t>(y + layout.y);
+        const auto* top_luma = luma_plane + source_y * pitch + layout.x;
+        const auto* bottom_luma = top_luma + pitch;
+        const auto* uv = chroma_plane + (source_y / 2) * pitch + layout.x;
+        auto* top_bgra = bgra + static_cast<size_t>(y) * bgra_stride;
+        auto* bottom_bgra = top_bgra + bgra_stride;
+        int x = 0;
+#ifdef WPIN_H264_SSE2
+        for (; x + 8 <= width; x += 8) {
+            const auto packed = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(uv + x));
+            const auto uv16 = _mm_sub_epi16(_mm_unpacklo_epi8(packed, _mm_setzero_si128()), _mm_set1_epi16(128));
+            const auto blue = _mm_madd_epi16(uv16, _mm_setr_epi16(516, 0, 516, 0, 516, 0, 516, 0));
+            const auto green = _mm_madd_epi16(uv16, _mm_setr_epi16(-100, -208, -100, -208, -100, -208, -100, -208));
+            const auto red = _mm_madd_epi16(uv16, _mm_setr_epi16(0, 409, 0, 409, 0, 409, 0, 409));
+            const size_t pixel = static_cast<size_t>(x) * 4;
+            nv12_row8_to_bgra_sse2(top_luma + x, top_bgra + pixel, blue, green, red);
+            nv12_row8_to_bgra_sse2(bottom_luma + x, bottom_bgra + pixel, blue, green, red);
+        }
+#endif
+        for (; x < width; x += 2) {
+            // Each NV12 chroma pair contributes to four pixels at an even crop origin.
+            const int u = uv[x] - 128, v = uv[x + 1] - 128;
+            const int blue = 516 * u + 128;
+            const int green = -100 * u - 208 * v + 128;
+            const int red = 409 * v + 128;
+            const auto convert = [&](int y_value, uint8_t* out) {
+                const int luma = 298 * std::max(0, y_value - 16);
+                out[0] = clamp_byte((luma + blue) >> 8);
+                out[1] = clamp_byte((luma + green) >> 8);
+                out[2] = clamp_byte((luma + red) >> 8);
+                out[3] = 255;
+            };
+            const size_t pixel = static_cast<size_t>(x) * 4;
+            convert(top_luma[x], top_bgra + pixel);
+            convert(top_luma[x + 1], top_bgra + pixel + 4);
+            convert(bottom_luma[x], bottom_bgra + pixel);
+            convert(bottom_luma[x + 1], bottom_bgra + pixel + 4);
+        }
+    }
+}
 
 class SpsBits {
 public:
@@ -370,10 +530,17 @@ bool sequence_layout(Bytes nal, int width, int height, Layout& layout) {
 }  // namespace
 
 struct H264Encoder::Impl {
+    enum class OutputStatusMode { disabled, skip, verify };
     Transform transform;
     int64_t duration = 0;
     std::vector<uint8_t> input;
     std::vector<uint8_t> sps, pps;
+    bool fast_mode_applied = false;
+    int worker_count = 0;
+    OutputStatusMode output_status_mode = OutputStatusMode::disabled;
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+    std::unique_ptr<X264Encoder> x264;
+#endif
 
     void parameters(const std::vector<Nal>& nals) {
         for (const auto nal : nals) {
@@ -394,12 +561,20 @@ struct H264Encoder::Impl {
         if (parse_annex_b(header, nals)) parameters(nals);
     }
 
-    HRESULT collect(std::vector<H264AccessUnit>& packets) {
+    HRESULT collect(std::vector<H264AccessUnit>& packets, bool after_input = false) {
+        bool verify_next_output = false;
         for (int i = 0; i < 16; ++i) {
             ComPtr<IMFSample> sample;
             const auto pixels = static_cast<size_t>(transform.width) * transform.height;
             const auto reserve = static_cast<DWORD>(pixels * 3 / 2 + 64 * 1024);
-            HRESULT hr = output_sample(*transform.mft.Get(), reserve, sample);
+            const bool check_status = after_input && output_status_mode != OutputStatusMode::disabled && i < 15;
+            bool clean_sample = false;
+            HRESULT hr = output_sample(*transform.mft.Get(), reserve, sample, check_status ? &clean_sample : nullptr);
+            if (verify_next_output) {
+                packets.back().output_probe_for_test = hr == MF_E_TRANSFORM_NEED_MORE_INPUT
+                    ? EncoderOutputProbe::verified_empty : EncoderOutputProbe::unexpected_output;
+                verify_next_output = false;
+            }
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
             if (FAILED(hr)) return hr;
             if (!sample) continue;
@@ -431,6 +606,18 @@ struct H264Encoder::Impl {
             }
             if (packet.annex_b.size() > kMaxAccessUnit) return MF_E_INVALID_STREAM_DATA;
             packets.push_back(std::move(packet));
+            if (clean_sample) {
+                DWORD ready = 0;
+                const auto readiness = transform.mft->GetOutputStatus(&ready);
+                if (readiness == S_OK && ready == 0) {
+                    if (output_status_mode == OutputStatusMode::skip) {
+                        packets.back().output_probe_for_test = EncoderOutputProbe::skipped;
+                        return S_OK;
+                    }
+                    verify_next_output = true;
+                }
+                if (readiness == E_NOTIMPL) output_status_mode = OutputStatusMode::disabled;
+            }
         }
         return E_UNEXPECTED;
     }
@@ -439,7 +626,7 @@ struct H264Encoder::Impl {
 H264Encoder::H264Encoder() = default;
 H264Encoder::~H264Encoder() = default;
 
-bool H264Encoder::open(int width, int height, int fps, int bitrate, std::string& error) {
+bool H264Encoder::open(int width, int height, int fps, int bitrate, std::string& error, bool allow_bench_fast_mode, bool prefer_software) {
     reset();
     error.clear();
     if (!dimensions_valid(width, height) || fps < 1 || fps > 60 || bitrate < 10000 || bitrate > 50'000'000) {
@@ -448,6 +635,21 @@ bool H264Encoder::open(int width, int height, int fps, int bitrate, std::string&
 
     auto impl = std::make_unique<Impl>();
     auto& transform = impl->transform;
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+    if (prefer_software) {
+        auto software = std::make_unique<X264Encoder>();
+        if (software->open(width, height, fps, bitrate, error)) {
+            impl->x264 = std::move(software);
+            transform.width = width;
+            transform.height = height;
+            impl_ = std::move(impl);
+            return true;
+        }
+        error.clear();
+    }
+#else
+    (void)prefer_software;
+#endif
     HRESULT hr = transform.create(kMicrosoftEncoder, width, height);
     if (FAILED(hr)) return fail(error, "Microsoft H.264 encoder is unavailable", hr);
     const HRESULT low_latency = configure(transform.codec.Get(), kLowLatency, 1, true);
@@ -464,8 +666,48 @@ bool H264Encoder::open(int width, int height, int fps, int bitrate, std::string&
     if (SUCCEEDED(hr)) hr = input->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(width));
     if (SUCCEEDED(hr)) hr = transform.mft->SetInputType(0, input.Get(), 0);
     if (SUCCEEDED(hr) && FAILED(low_latency)) hr = configure(transform.codec.Get(), kLowLatency, 1, true);
+    auto* codec = transform.codec.Get();
+    wchar_t fast_mode[2]{};
+    const bool fast_mode_requested = SUCCEEDED(hr) && allow_bench_fast_mode && codec &&
+        GetEnvironmentVariableW(L"WPIN_BENCH_H264_FAST", fast_mode, 2) == 1 && fast_mode[0] == L'1';
+    const bool fast_mode_set = fast_mode_requested && codec->IsSupported(&kQualityVsSpeed) == S_OK &&
+        SUCCEEDED(configure(codec, kQualityVsSpeed, 0));
+
+    // Keep low latency enabled: the Microsoft encoder parallelizes slices of a single frame.
+    wchar_t workers[2]{};
+    UINT32 worker_count_requested = 0;
+    if (SUCCEEDED(hr) && allow_bench_fast_mode && codec &&
+        GetEnvironmentVariableW(L"WPIN_BENCH_H264_WORKERS", workers, 2) == 1 &&
+        workers[0] >= L'1' && workers[0] <= L'4') {
+        worker_count_requested = static_cast<UINT32>(workers[0] - L'0');
+    }
+    const bool workers_set = worker_count_requested && codec->IsSupported(&kWorkerThreads) == S_OK &&
+        configure(codec, kWorkerThreads, worker_count_requested) == S_OK;
+
+    wchar_t output_status[2]{};
+    if (SUCCEEDED(hr) && allow_bench_fast_mode &&
+        GetEnvironmentVariableW(L"WPIN_BENCH_H264_OUTPUT_STATUS", output_status, 2) == 1 &&
+        (output_status[0] == L'1' || output_status[0] == L'2') &&
+        is_single_stream_sync_transform(*transform.mft.Get())) {
+        impl->output_status_mode = output_status[0] == L'1' ? Impl::OutputStatusMode::skip : Impl::OutputStatusMode::verify;
+    }
+
     if (SUCCEEDED(hr)) hr = transform.start();
     if (FAILED(hr)) return fail(error, "Could not configure the low-latency H.264 encoder", hr);
+    if (fast_mode_set) {
+        VARIANT value{};
+        impl->fast_mode_applied = SUCCEEDED(codec->GetValue(&kQualityVsSpeed, &value)) &&
+            value.vt == VT_UI4 && value.ulVal == 0;
+        VariantClear(&value);
+    }
+    if (workers_set) {
+        VARIANT value{};
+        if (codec->GetValue(&kWorkerThreads, &value) == S_OK && value.vt == VT_UI4 &&
+            value.ulVal == worker_count_requested) {
+            impl->worker_count = static_cast<int>(value.ulVal);
+        }
+        VariantClear(&value);
+    }
     impl->duration = 10'000'000 / fps;
     impl_ = std::move(impl);
     return true;
@@ -483,6 +725,35 @@ bool H264Encoder::encode(Bytes bgra, int64_t timestamp_us, bool keyframe,
     }
 
     nv12_from_bgra(bgra, transform.width, transform.height, impl_->input);
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+    if (impl_->x264) {
+        if (!impl_->x264->encode(impl_->input, timestamp_us, keyframe, packets, error)) {
+            packets.clear();
+            reset();
+            return false;
+        }
+        if (packets.size() != 1) {
+            packets.clear();
+            reset();
+            return fail(error, "x264 did not return one access unit per input");
+        }
+        const auto& packet = packets.front();
+        std::vector<Nal> nals;
+        const bool parsed = parse_annex_b(Bytes(packet.annex_b), nals);
+        const auto contains = [&](int type) {
+            return std::any_of(nals.begin(), nals.end(), [type](const Nal& nal) { return nal.type() == type; });
+        };
+        if (!parsed || packet.timestamp_us != timestamp_us || !(contains(1) || contains(5)) ||
+            (packet.keyframe && !(contains(5) && contains(7) && contains(8))) ||
+            (keyframe && !packet.keyframe)) {
+            packets.clear();
+            reset();
+            return fail(error, "x264 access unit failed timestamp or H.264 validation", MF_E_INVALID_STREAM_DATA);
+        }
+        transform.last_input = timestamp_us;
+        return true;
+    }
+#endif
     ComPtr<IMFSample> sample;
     HRESULT hr = input_sample(*transform.mft.Get(), impl_->input, transform.relative_ticks(timestamp_us),
                               impl_->duration, sample);
@@ -499,7 +770,7 @@ bool H264Encoder::encode(Bytes bgra, int64_t timestamp_us, bool keyframe,
     }
     if (SUCCEEDED(hr)) {
         transform.last_input = timestamp_us;
-        hr = impl_->collect(packets);
+        hr = impl_->collect(packets, true);
     }
     if (FAILED(hr)) {
         packets.clear();
@@ -509,12 +780,25 @@ bool H264Encoder::encode(Bytes bgra, int64_t timestamp_us, bool keyframe,
     return true;
 }
 
+bool H264Encoder::fast_mode_applied_for_test() const { return impl_ && impl_->fast_mode_applied; }
+
+bool H264Encoder::uses_x264() const {
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+    return impl_ && impl_->x264;
+#else
+    return false;
+#endif
+}
+
+int H264Encoder::worker_count_for_test() const { return impl_ ? impl_->worker_count : 0; }
+
 void H264Encoder::reset() { impl_.reset(); }
 
 struct H264Decoder::Impl {
     Transform transform;
     Layout sps_layout{};
     Layout output_layout{};
+    std::vector<uint8_t> tight_nv12;
     size_t stride = 0;
     bool began = false;
 
@@ -553,10 +837,11 @@ struct H264Decoder::Impl {
         return MF_E_INVALIDMEDIATYPE;
     }
 
-    HRESULT convert_nv12(IMFSample& sample, H264DecodedFrame& frame) const {
+    HRESULT convert_nv12(IMFSample& sample, H264DecodedFrame& frame) {
         const auto& layout = output_layout;
         const int width = transform.width, height = transform.height;
-        if (layout.width < layout.x + width || layout.height < layout.y + height) return MF_E_INVALID_STREAM_DATA;
+        if (layout.x < 0 || layout.y < 0 || layout.x % 2 != 0 || layout.y % 2 != 0 ||
+            layout.x > layout.width - width || layout.y > layout.height - height) return MF_E_INVALID_STREAM_DATA;
         if ((layout.width != width || layout.height != height) &&
             (layout.width != sps_layout.width || layout.height != sps_layout.height)) return MF_E_INVALID_STREAM_DATA;
 
@@ -565,7 +850,6 @@ struct H264Decoder::Impl {
         if (FAILED(hr)) return hr;
 
         ComPtr<IMF2DBuffer> surface;
-        std::vector<uint8_t> tight;
         BufferLock buffer;
         Bytes nv12;
         size_t pitch = stride;
@@ -575,13 +859,13 @@ struct H264Decoder::Impl {
             hr = surface->GetContiguousLength(&length);
             if (FAILED(hr)) return hr;
             if (length != expected) return MF_E_INVALID_STREAM_DATA;
-            tight.resize(length);
-            hr = surface->ContiguousCopyTo(tight.data(), length);
+            tight_nv12.resize(length);
+            hr = surface->ContiguousCopyTo(tight_nv12.data(), length);
             if (FAILED(hr)) return hr;
-            nv12 = tight;
+            nv12 = tight_nv12;
             pitch = static_cast<size_t>(layout.width);
         } else {
-            hr = buffer.open(sample);
+            hr = buffer.open(media);
             if (FAILED(hr)) return hr;
             nv12 = buffer.bytes();
         }
@@ -591,20 +875,7 @@ struct H264Decoder::Impl {
         frame.width = width;
         frame.height = height;
         frame.bgra.resize(static_cast<size_t>(width) * height * 4);
-        for (int y = 0; y < height; ++y) {
-            const auto source_y = static_cast<size_t>(y + layout.y);
-            for (int x = 0; x < width; ++x) {
-                const auto source_x = static_cast<size_t>(x + layout.x);
-                const auto uv = chroma + pitch * (source_y / 2) + (source_x & ~size_t{1});
-                const int luma = 298 * std::max(0, nv12[pitch * source_y + source_x] - 16);
-                const int u = nv12[uv] - 128, v = nv12[uv + 1] - 128;
-                auto* pixel = frame.bgra.data() + (static_cast<size_t>(y) * width + x) * 4;
-                pixel[0] = clamp_byte((luma + 516 * u + 128) >> 8);
-                pixel[1] = clamp_byte((luma - 100 * u - 208 * v + 128) >> 8);
-                pixel[2] = clamp_byte((luma + 409 * v + 128) >> 8);
-                pixel[3] = 255;
-            }
-        }
+        bgra_from_nv12(nv12, pitch, layout, width, height, frame.bgra.data());
         return S_OK;
     }
 

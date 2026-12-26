@@ -31,11 +31,75 @@ struct DisplayWindowIdentity {
     RECT bounds{};
 };
 
+struct MaskScanTrace {
+    bool used_uia = false;
+    double guard_ms = 0.0;
+    double guard_children_ms = 0.0;
+    double guard_password_messages_ms = 0.0;
+    unsigned guard_password_messages = 0;
+    const char* guard_outcome = nullptr;
+    double native_enum_ms = 0.0;
+    double uia_root_ms = 0.0;
+    double uia_descendants_ms = 0.0;
+    bool full_uia_requested_for_test = false;
+    bool used_live_fallback = false;
+    double uia_build_cache_ms = 0.0;
+    double uia_cached_read_ms = 0.0;
+    double uia_live_find_ms = 0.0;
+    double uia_live_read_ms = 0.0;
+};
+
+struct PrintWindowTrace {
+    double dc_ms = 0.0;
+    double paint_ms = 0.0;
+    double flush_ms = 0.0;
+    unsigned attempts = 0;
+    unsigned flags = 0;
+};
+
+struct CaptureScheduleTrace {
+    double forced_requested_s = 0.0;
+    double prior_capture_started_s = 0.0;
+    double prior_capture_finished_s = 0.0;
+    bool prior_capture_periodic = false;
+    const char* trigger = nullptr;
+};
+
 struct CaptureTiming {
     double privacy_ms = 0.0;
     double capture_ms = 0.0;
     double jpeg_ms = 0.0;
     bool jpeg_reused = false;
+    bool prefer_software_codecs = false;
+    bool rtc_x264_applied = false;
+    bool jpeg_turbo_applied = false;
+
+    // Local, opt-in steady-clock timestamps for frames verified by the latency harness.
+    double source_started_s = 0.0;
+    double source_ready_s = 0.0;
+    double pre_privacy_ms = 0.0;
+    double post_privacy_ms = 0.0;
+    double pixels_started_s = 0.0;
+    double pixels_finished_s = 0.0;
+    double actual_source_s = 0.0;
+    PrintWindowTrace print_window;
+    CaptureScheduleTrace schedule;
+    MaskScanTrace pre_mask_scan;
+    MaskScanTrace post_mask_scan;
+    double rtc_started_s = 0.0;
+    double rtc_canvas_ready_s = 0.0;
+    double rtc_encode_ready_s = 0.0;
+    double rtp_send_started_s = 0.0;
+    double rtp_received_s = 0.0;
+    double decoded_ready_s = 0.0;
+    double jpeg_started_s = 0.0;
+    double jpeg_ready_s = 0.0;
+    size_t rtc_packet_bytes = 0;
+    bool rtc_keyframe = false;
+    bool rtc_fast_mode_applied = false;
+    int rtc_encoder_workers = 0;
+    double rtp_callback_s = 0.0;
+    int rtc_encoder_output_probe = 0;
 };
 
 struct CapturedFrame {
@@ -70,7 +134,9 @@ bool inspect_window(HWND hwnd, WindowInfo& out);
 bool inspect_display_input_window(HWND hwnd, WindowInfo& out);
 
 /// Computes a conservative bounding rect of pixel changes between two equal-size BGRA frames.
-bool compute_changed_rect(const uint8_t* prev_bgra, const uint8_t* next_bgra, int w, int h, int out_rect[4]);
+// When requested, also compare all BGRA bytes for exact JPEG cache reuse.
+bool compute_changed_rect(const uint8_t* prev_bgra, const uint8_t* next_bgra, int w, int h, int out_rect[4],
+                          bool* identical = nullptr);
 
 /// Single-window capturer honoring WGC on Win10 1903+/11 and PrintWindow(PW_RENDERFULLCONTENT)
 /// on Win8.1 / Server 2012 R2. Never captures unrelated windows or the whole desktop.
@@ -88,7 +154,8 @@ public:
     void set_mask_provider(std::function<bool(HWND, std::vector<MaskRect>&, std::string&)> fn);
 
     /// Captures one frame of the bound HWND. Applies privacy black masks; fails closed if mask check fails.
-    bool capture_frame(CapturedFrame& out, bool encode_jpeg = true, bool keep_bgra = false);
+    bool capture_frame(CapturedFrame& out, bool encode_jpeg = true, bool keep_bgra = false,
+                       bool measure_for_test = false);
     /// Writes a 32-bit frame sequence watermark strip into top row (matching macOS 32-bit WebRTC band).
     static void stamp_seq_watermark(std::vector<uint8_t>& bgra, int w, int h, uint32_t seq);
     static bool read_seq_watermark(const uint8_t* bgra, int w, int h, uint32_t& seq_out);
@@ -103,6 +170,9 @@ private:
 
 /// Fast WIC-based BGR/BGRA -> JPEG encoder with configurable quality.
 std::vector<uint8_t> encode_bgra_jpeg(const uint8_t* bgra, int w, int h, float quality = 0.72f);
+
+std::vector<uint8_t> encode_realtime_jpeg(const uint8_t* bgra, int w, int h, float quality,
+                                        CaptureTiming& timing);
 
 /// Crops a JPEG ROI in memory using WIC (mirrors macOS crop_jpeg_roi in ecu_hub.cpp).
 bool crop_jpeg_roi_wic(const std::vector<uint8_t>& jpeg, const int rect[4], int full_w, int full_h,

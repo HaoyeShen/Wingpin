@@ -10,10 +10,13 @@
 
 namespace wpin::client {
 
+enum class EncoderOutputProbe { none, skipped, verified_empty, unexpected_output };
+
 struct H264AccessUnit {
     std::vector<uint8_t> annex_b;
     int64_t timestamp_us = 0;
     bool keyframe = false;
+    EncoderOutputProbe output_probe_for_test = EncoderOutputProbe::none;
 };
 
 struct H264DecodedFrame {
@@ -33,9 +36,14 @@ public:
     H264Encoder(const H264Encoder&) = delete;
     H264Encoder& operator=(const H264Encoder&) = delete;
 
-    bool open(int width, int height, int fps, int bitrate, std::string& error);
+    bool open(int width, int height, int fps, int bitrate, std::string& error, bool allow_bench_fast_mode = false,
+              bool prefer_software = false);
     bool encode(std::span<const uint8_t> bgra, int64_t timestamp_us, bool keyframe,
                 std::vector<H264AccessUnit>& packets, std::string& error);
+    bool fast_mode_applied_for_test() const;
+    bool uses_x264() const;
+    // Returns the confirmed benchmark worker count, or 0 without a confirmed override.
+    int worker_count_for_test() const;
     void reset();
 
 private:

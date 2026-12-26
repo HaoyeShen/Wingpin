@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <string>
 #include <vector>
@@ -28,6 +29,8 @@ struct SessionConfig {
     int max_refusals = 3;
     bool drive_allowed = true;
     bool low_latency_window = false;  // Single-window sharing only, read at start.
+    bool record_frame_backend_for_test = false;
+    std::optional<bool> capture_mta_for_test;
 };
 
 struct LiveOptions {
@@ -48,6 +51,11 @@ struct SessionSnapshot {
     double last_capture_ms = 0.0;
     double last_action_ms = 0.0;
     std::string capture_backend;
+    uint64_t display_capture_attempts = 0;
+    uint64_t display_capture_completions = 0;
+    std::string display_capture_last_transient;
+    const char* display_capture_stage = "not_started";
+    uint32_t display_capture_window_index = 0;
     bool live_allowed = false;
     bool live_connecting = false;
     bool live_active = false;
@@ -60,6 +68,12 @@ struct SessionSnapshot {
     uint64_t visual_verified_frames = 0;
     std::vector<uint8_t> last_preview_bgra;
     bool low_latency_window = false;
+};
+
+struct FrameDiagnostics {
+    std::string capture_backend;
+    CaptureTiming timing;
+    double frame_send_started_s = 0.0;
 };
 
 /// Manages the local Wingpin `ecu-hub` child process and authenticated WebSocket
@@ -90,6 +104,7 @@ public:
     bool set_realtime_visual(bool enabled, std::string& error);
     bool start_visual_task(std::string text, std::string provider, std::string& error);
     bool visual_step_for_test(const std::string& line, std::string& error);
+    std::optional<FrameDiagnostics> frame_diagnostics_for_test(uint64_t seq) const;
     static bool realtime_visual_available();
     void approve_confirm(const std::string& confirm_id, bool allow);
     void emergency_stop(const char* reason = "user_stop");

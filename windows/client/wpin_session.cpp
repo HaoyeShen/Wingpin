@@ -38,9 +38,8 @@ namespace fs = std::filesystem;
 namespace wpin::client {
 namespace {
 
-double steady_s() {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+double steady_s(std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now()) {
+    return std::chrono::duration<double>(at.time_since_epoch()).count();
 }
 
 void append_be64(std::string& out, uint64_t v) {
@@ -145,11 +144,13 @@ struct ClientSession::Impl {
     std::atomic_bool running{false};
     std::atomic_bool connected{false};
     std::atomic_bool paused{false};
-    std::atomic_bool refresh_now{false};
     std::atomic_bool pending_forced_frame{false};
     std::atomic_bool stop_pending{false};
     std::atomic_bool display_frame_held{true};
     int transient_hold_streak = 0;
+    uint64_t display_capture_attempts = 0;
+    uint64_t display_capture_completions = 0;
+    std::string display_capture_last_transient;
     std::string hold_reason;
     std::string status = "未连接";
     uint32_t last_seq = 0;
@@ -165,6 +166,7 @@ struct ClientSession::Impl {
         double captured_at;
         std::vector<MaskRect> masks;
         std::vector<DisplayWindowIdentity> windows;
+        std::optional<FrameDiagnostics> diagnostics;
     };
     std::deque<FrameMapping> sent_frames;
 
@@ -188,8 +190,15 @@ struct ClientSession::Impl {
     ULONGLONG live_begin = 0;
     ULONGLONG live_send_wait = 0;
     std::string live_sent_id;
+    enum class FrameRequest { none, immediate, after_posted_input };
     std::mutex capture_wait_mu;
     std::condition_variable capture_wake;
+    FrameRequest frame_request = FrameRequest::none; // Guarded by capture_wait_mu while running.
+    // Schedule diagnostics and the experimental deadline are guarded by capture_wait_mu.
+    double forced_requested_s = 0.0;
+    double prior_capture_started_s = 0.0;
+    double prior_capture_finished_s = 0.0;
+    bool prior_capture_periodic = false;
 
     SingleWindowCapturer capturer;
     SingleDisplayCapturer display_capturer;
@@ -399,10 +408,14 @@ struct ClientSession::Impl {
         return send_env("session.create", std::move(data));
     }
 
-    void request_frame() {
+    void request_frame(FrameRequest request = FrameRequest::immediate) {
         std::lock_guard lock(capture_wait_mu);
+        if (request == FrameRequest::after_posted_input && (paused.load() || arbiter.is_stopped())) return;
         pending_forced_frame.store(true);
-        refresh_now.store(true);
+        if (cfg.record_frame_backend_for_test && !display && (frame_request == FrameRequest::none ||
+            (frame_request != FrameRequest::after_posted_input && request == FrameRequest::after_posted_input)))
+            forced_requested_s = steady_s();
+        if (frame_request != FrameRequest::after_posted_input) frame_request = request;
         capture_wake.notify_one();
     }
 
@@ -558,8 +571,10 @@ struct ClientSession::Impl {
 #include "wpin_visual_session.inc"
 #endif
 
-    void push_frame(bool force, HRESULT capture_apartment) {
-        if (!running.load() || !connected.load() || paused.load()) return;
+    enum class FrameResult { unavailable, unchanged, changed };
+
+    FrameResult push_frame(bool force, HRESULT capture_apartment, const CaptureScheduleTrace& schedule) {
+        if (!running.load() || !connected.load() || paused.load()) return FrameResult::unavailable;
         const auto t0 = std::chrono::steady_clock::now();
         {
             std::lock_guard lock(mu);
@@ -576,11 +591,16 @@ struct ClientSession::Impl {
         {
             std::lock_guard lock(mu);
             realtime = !visual_epoch.empty();
-            if (realtime && visual_epoch != visual_worker_epoch) return;
+            if (realtime && visual_epoch != visual_worker_epoch) return FrameResult::unavailable;
         }
 #endif
         CapturedFrame f;
         bool ok = false;
+        const bool measure_display = display && cfg.record_frame_backend_for_test;
+        if (measure_display) {
+            std::lock_guard lock(mu);
+            ++display_capture_attempts;
+        }
         if (FAILED(capture_apartment)) {
             f.hold_reason = "capture_com_mta_unavailable";
         } else if (display) {
@@ -588,7 +608,7 @@ struct ClientSession::Impl {
             if (before) {
                 f.hold_reason = before;
                 display_capturer.release_capture_resources();
-            } else if (display_capturer.capture_frame(f, true, true)) {
+            } else if (display_capturer.capture_frame(f, true, true, measure_display)) {
                 const auto* after = display_hold_reason();
                 if (after) {
                     f = {};
@@ -597,10 +617,25 @@ struct ClientSession::Impl {
                 } else ok = true;
             }
         } else {
-            ok = target_is_available() && capturer.capture_frame(f, !realtime, true) && target_is_available();
+            ok = target_is_available() &&
+                 capturer.capture_frame(f, !realtime, true, cfg.record_frame_backend_for_test) &&
+                 target_is_available();
         }
-        if (!running.load() || !connected.load() || paused.load()) return;
-        const double cap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (measure_display) {
+            std::lock_guard lock(mu);
+            ++display_capture_completions;
+        }
+        if (!running.load() || !connected.load() || paused.load()) return FrameResult::unavailable;
+        const auto t1 = std::chrono::steady_clock::now();
+        const double cap_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+        f.timing.prefer_software_codecs = !display && realtime && cfg.low_latency_window;
+#endif
+        if (cfg.record_frame_backend_for_test) {
+            f.timing.source_started_s = steady_s(t0);
+            f.timing.source_ready_s = steady_s(t1);
+            if (!display) f.timing.schedule = schedule;
+        }
         if (!ok || f.privacy_held) {
             if (display && !display_frame_held.exchange(true)) executor.release_all_held();
             const std::string reason = f.hold_reason.empty() ? "privacy_hold" : f.hold_reason;
@@ -615,9 +650,13 @@ struct ClientSession::Impl {
                 reason == "display_post_mask_window_identity_changed" ||
                 reason == "display_post_mask_window_geometry_changed" ||
                 reason == "display_window_masks_changed");
+            if (measure_display && transient_race) {
+                std::lock_guard lock(mu);
+                display_capture_last_transient = reason;
+            }
             if (transient_race && transient_hold_streak < 30) {
                 ++transient_hold_streak;
-                return;
+                return FrameResult::unavailable;
             }
             bool state_changed = false;
             {
@@ -637,7 +676,7 @@ struct ClientSession::Impl {
                 if (!display) st["drive_consent"] = false;
                 send_env("client.state", std::move(st));
             }
-            return;
+            return FrameResult::unavailable;
         }
         transient_hold_streak = 0;
         const bool display_input_blocked = display && f.visible_windows.empty();
@@ -654,16 +693,19 @@ struct ClientSession::Impl {
             last_seq = f.seq;
             last_w = f.width;
             last_h = f.height;
-            preview_bgra = f.bgra;
+            if (realtime) preview_bgra = f.bgra;
+            else preview_bgra = std::move(f.bgra);
         }
+        const auto result = f.changed ? FrameResult::changed : FrameResult::unchanged;
 #ifdef WPIN_HAS_RTC
         if (realtime) {
-            if (!running.load() || !connected.load() || paused.load() || !target_is_available()) return;
+            if (!running.load() || !connected.load() || paused.load() || !target_is_available())
+                return FrameResult::unavailable;
             visual_media.submit(std::move(f));
-            return;
+            return result;
         }
         if (visual_transport_held) {
-            if (!update_transport_hold(false)) return;
+            if (!update_transport_hold(false)) return FrameResult::unavailable;
             force = true;
         }
 #endif
@@ -674,8 +716,10 @@ struct ClientSession::Impl {
             force = true;
         }
         if (force || f.changed || display_gate_changed) {
-            if (send_captured_frame(f)) pending_forced_frame.store(false);
+            if (!send_captured_frame(f)) return FrameResult::unavailable;
+            pending_forced_frame.store(false);
         }
+        return result;
     }
 
     bool send_captured_frame(const CapturedFrame& f) {
@@ -702,11 +746,15 @@ struct ClientSession::Impl {
             std::lock_guard lock(mu);
             if (!running.load() || !connected.load() || !hold_reason.empty() || paused.load() ||
                 !target_is_available()) return false;
+            std::optional<FrameDiagnostics> diagnostics;
+            if (cfg.record_frame_backend_for_test)
+                diagnostics.emplace(FrameDiagnostics{f.capture_backend, f.timing, steady_s()});
             sent_frames.push_back({f.seq, f.width, f.height,
                                    {f.win_x, f.win_y, f.win_x + f.win_w, f.win_y + f.win_h},
                                    f.captured_s,
                                    display ? f.password_masks : std::vector<MaskRect>{},
-                                   display ? f.visible_windows : std::vector<DisplayWindowIdentity>{}});
+                                   display ? f.visible_windows : std::vector<DisplayWindowIdentity>{},
+                                   std::move(diagnostics)});
             if (sent_frames.size() > 64) sent_frames.pop_front();
         }
         if (!send_env("media.frame.meta", std::move(meta))) return false;
@@ -899,7 +947,7 @@ struct ClientSession::Impl {
 
         ecu::json::Value results = ecu::json::Value::array();
         const auto t_start = std::chrono::steady_clock::now();
-        bool refresh_after_batch = false;
+        auto refresh_after_batch = FrameRequest::none;
         for (const auto& cmd : cmds->as_array()) {
             if (!cmd.is_object()) continue;
             const std::string cid = cmd.get("cmd_id") ? cmd.get("cmd_id")->as_string_or("") : "";
@@ -1024,13 +1072,14 @@ struct ClientSession::Impl {
             if (r.interrupted) observed["interrupted"] = true;
             rv["observed"] = std::move(observed);
             if (!r.ok && !r.detail.empty()) rv["error"] = r.detail;
-            if (cmd.get("feedback_frame") && cmd.get("feedback_frame")->as_bool()) {
-                rv["feedback_after"] = *rv.get("at");
-                request_frame();
-            } else if (r.ok && verb != "move" && (r.via == "uia" || r.via == "send_input" || r.via == "post_message")) {
-                // Control acknowledgements do not wait for video, but the shared
-                // stream can start refreshing without waiting for its idle cadence.
-                refresh_after_batch = true;
+            const auto* feedback = cmd.get("feedback_frame");
+            const bool wants_feedback = feedback && feedback->as_bool();
+            if (wants_feedback) rv["feedback_after"] = *rv.get("at");
+            if (r.ok && !r.interrupted && verb != "move" && r.via == "post_message") {
+                refresh_after_batch = FrameRequest::after_posted_input;
+            } else if (refresh_after_batch == FrameRequest::none &&
+                       (wants_feedback || (r.ok && verb != "move" && (r.via == "uia" || r.via == "send_input")))) {
+                refresh_after_batch = FrameRequest::immediate;
             }
             results.as_array().push_back(std::move(rv));
         }
@@ -1042,8 +1091,8 @@ struct ClientSession::Impl {
         resp["results"] = std::move(results);
         // Send completed input ACK BEFORE waking the capture thread so a transient
         // privacy client.state cannot race ahead of the ACK and trigger a false cancel.
-        send_env("computer.command.results", std::move(resp));
-        if (refresh_after_batch) request_frame();
+        const bool sent = send_env("computer.command.results", std::move(resp));
+        if (sent && refresh_after_batch != FrameRequest::none) request_frame(refresh_after_batch);
     }
 
     void handle_server_msg(const std::string& json_text) {
@@ -1216,8 +1265,15 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
         return false;
     }
     impl_->stop_pending.store(false);
-    impl_->refresh_now.store(false);
-    impl_->pending_forced_frame.store(true);
+    {
+        std::lock_guard lock(impl_->capture_wait_mu);
+        impl_->frame_request = Impl::FrameRequest::none;
+        impl_->pending_forced_frame.store(true);
+        impl_->forced_requested_s = 0.0;
+        impl_->prior_capture_started_s = 0.0;
+        impl_->prior_capture_finished_s = 0.0;
+        impl_->prior_capture_periodic = false;
+    }
     impl_->running.store(true);
     impl_->paused.store(false);
     impl_->arbiter.start([this](const char* why) { emergency_stop(why); });
@@ -1274,14 +1330,24 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
             on_emergency_stop("connection_closed");
     });
 
-    impl_->cap_thread = std::thread([this, low_latency_window] {
-        // Keep the existing apartment on systems whose window capture uses WGC.
-        const auto capture_apartment = low_latency_window && !SingleWindowCapturer::is_wgc_available()
-            ? capture_detail::initialize_capture_worker_mta() : S_OK;
+    const auto requested_capture_mta = cfg.record_frame_backend_for_test ? cfg.capture_mta_for_test : std::nullopt;
+    const bool record_capture_schedule = !monitor && cfg.record_frame_backend_for_test;
+    impl_->cap_thread = std::thread([this, low_latency_window, display = monitor != nullptr,
+                                     requested_capture_mta, record_capture_schedule] {
+        // Desktop UIA scans run on an MTA worker that owns no windows.
+        // Keep the existing single-window apartment selection for WGC.
+        const bool capture_mta = requested_capture_mta ? *requested_capture_mta
+            : display || (low_latency_window && !SingleWindowCapturer::is_wgc_available());
+        const auto capture_apartment = capture_mta ? capture_detail::initialize_capture_worker_mta() : S_OK;
         using Clock = std::chrono::steady_clock;
+        constexpr auto capture_interval = std::chrono::milliseconds(33);
+        constexpr auto posted_input_retry_interval = std::chrono::milliseconds(4);
         auto next_capture = Clock::now();
+        std::optional<Clock::time_point> follow_up;
+        double follow_up_requested_s = 0.0;
         while (impl_->running.load()) {
             if (impl_->stop_pending.exchange(false)) {
+                follow_up.reset();
                 impl_->executor.release_all_held();
                 if (impl_->display) impl_->display_capturer.release_capture_resources();
                 else impl_->capturer.release_capture_resources();
@@ -1292,10 +1358,47 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
             const bool frame_ready = impl_->visual_frame_ready.exchange(false);
             if (frame_ready) impl_->service_visual(visual_epoch);
 #endif
-            const bool refresh = impl_->refresh_now.exchange(false);
-            if (refresh || Clock::now() >= next_capture) {
-                impl_->push_frame(refresh || impl_->pending_forced_frame.load(), capture_apartment);
-                next_capture = Clock::now() + std::chrono::milliseconds(33);
+            if (follow_up && (impl_->paused.load() || impl_->arbiter.is_stopped())) follow_up.reset();
+            Impl::FrameRequest request;
+            Clock::time_point started;
+            bool refresh, retry_due, capture_due;
+            CaptureScheduleTrace schedule;
+            {
+                std::lock_guard lock(impl_->capture_wait_mu);
+                request = std::exchange(impl_->frame_request, Impl::FrameRequest::none);
+                const auto requested_s = std::exchange(impl_->forced_requested_s, 0.0);
+                started = Clock::now();
+                refresh = request != Impl::FrameRequest::none;
+                retry_due = follow_up && started >= *follow_up;
+                capture_due = refresh || retry_due || started >= next_capture;
+                if (capture_due && record_capture_schedule) {
+                    schedule.forced_requested_s = refresh ? requested_s : (retry_due ? follow_up_requested_s : 0.0);
+                    schedule.prior_capture_started_s = impl_->prior_capture_started_s;
+                    schedule.prior_capture_finished_s = impl_->prior_capture_finished_s;
+                    schedule.prior_capture_periodic = impl_->prior_capture_periodic;
+                    schedule.trigger = refresh ? "forced" : (retry_due ? "retry" : "periodic");
+                }
+            }
+            if (capture_due) {
+                follow_up.reset();
+                const bool force = refresh || retry_due || impl_->pending_forced_frame.load();
+                const auto capture_started = Clock::now();
+                const auto capture = impl_->push_frame(force, capture_apartment, schedule);
+                const auto capture_finished = Clock::now();
+                if (record_capture_schedule) {
+                    std::lock_guard lock(impl_->capture_wait_mu);
+                    impl_->prior_capture_started_s = steady_s(capture_started);
+                    impl_->prior_capture_finished_s = steady_s(capture_finished);
+                    impl_->prior_capture_periodic = !refresh && !retry_due;
+                }
+                next_capture = capture_finished + capture_interval;
+                // Give queued input one more guarded capture if the pixels stayed still.
+                // Let a changed frame reach the observer without another capture ahead of it.
+                if (capture == Impl::FrameResult::unchanged && request == Impl::FrameRequest::after_posted_input &&
+                    !impl_->paused.load() && !impl_->arbiter.is_stopped()) {
+                    follow_up = started + posted_input_retry_interval;
+                    follow_up_requested_s = schedule.forced_requested_s;
+                }
             }
 #ifdef WPIN_HAS_RTC
             if (impl_->visual_frame_ready.exchange(false) || !frame_ready)
@@ -1303,11 +1406,13 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
 #endif
             impl_->service_live();
             std::unique_lock lock(impl_->capture_wait_mu);
-            impl_->capture_wake.wait_until(lock, next_capture, [this] {
+            const auto wake_at = std::min(next_capture, follow_up.value_or(next_capture));
+            impl_->capture_wake.wait_until(lock, wake_at, [this, &follow_up] {
 #ifdef WPIN_HAS_RTC
                 if (impl_->visual_frame_ready.load()) return true;
 #endif
-                return !impl_->running.load() || impl_->refresh_now.load() || impl_->stop_pending.load();
+                return !impl_->running.load() || impl_->frame_request != Impl::FrameRequest::none ||
+                       impl_->stop_pending.load() || (follow_up && impl_->paused.load());
             });
         }
 #ifdef WPIN_HAS_RTC
@@ -1346,6 +1451,14 @@ void ClientSession::stop() {
     if (impl_->visual_control_thread.joinable()) impl_->visual_control_thread.join();
     if (impl_->visual_task.joinable()) impl_->visual_task.join();
 #endif
+    {
+        std::lock_guard lock(impl_->capture_wait_mu);
+        impl_->frame_request = Impl::FrameRequest::none;
+        impl_->forced_requested_s = 0.0;
+        impl_->prior_capture_started_s = 0.0;
+        impl_->prior_capture_finished_s = 0.0;
+        impl_->prior_capture_periodic = false;
+    }
     {
         std::lock_guard lock(impl_->send_mu);
         if (impl_->ws != INVALID_SOCKET) closesocket(impl_->ws);
@@ -1397,6 +1510,8 @@ void ClientSession::stop() {
     impl_->hub_port = 0;
     impl_->last_controls = {};
     impl_->transient_hold_streak = 0;
+    impl_->display_capture_attempts = impl_->display_capture_completions = 0;
+    impl_->display_capture_last_transient.clear();
     impl_->pending_forced_frame.store(false);
     impl_->paused.store(false);
 #ifdef WPIN_HAS_RTC
@@ -1644,6 +1759,15 @@ void ClientSession::emergency_stop(const char* reason) {
     if (on_emergency_stop) on_emergency_stop(reason ? reason : "user_stop");
 }
 
+std::optional<FrameDiagnostics> ClientSession::frame_diagnostics_for_test(uint64_t seq) const {
+    std::lock_guard lock(impl_->mu);
+    const auto& frames = impl_->sent_frames;
+    const auto match = std::find_if(frames.rbegin(), frames.rend(), [&](const auto& frame) {
+        return frame.seq == seq;
+    });
+    return match == frames.rend() ? std::nullopt : match->diagnostics;
+}
+
 SessionSnapshot ClientSession::snapshot(bool include_preview) const {
     SessionSnapshot s;
     std::lock_guard lock(impl_->mu);
@@ -1659,6 +1783,13 @@ SessionSnapshot ClientSession::snapshot(bool include_preview) const {
     s.last_capture_ms = impl_->last_capture_ms;
     s.last_action_ms = impl_->last_action_ms;
     s.capture_backend = impl_->capture_backend;
+    s.display_capture_attempts = impl_->display_capture_attempts;
+    s.display_capture_completions = impl_->display_capture_completions;
+    s.display_capture_last_transient = impl_->display_capture_last_transient;
+    if (impl_->cfg.record_frame_backend_for_test && impl_->display) {
+        s.display_capture_stage = impl_->display_capturer.capture_stage_for_test();
+        s.display_capture_window_index = impl_->display_capturer.capture_window_index_for_test();
+    }
     s.low_latency_window = s.connected && impl_->cfg.low_latency_window;
     s.live_allowed = impl_->live_allowed;
     s.live_connecting = impl_->live && impl_->live->pending;

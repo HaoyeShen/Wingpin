@@ -149,14 +149,22 @@ bool write_pipe(Control fd, std::string_view bytes, HANDLE stop) {
 
 bool read_line(Control fd, std::string& carry, std::string& line, int timeout_ms, HANDLE stop) {
     const auto start = GetTickCount64();
+    size_t scanned = 0;
     for (;;) {
         if (stop && WaitForSingleObject(stop, 0) != WAIT_TIMEOUT) return false;
-        const size_t end = carry.find('\n');
+        const size_t end = carry.find('\n', scanned);
         if (end != carry.npos) {
-            line.assign(carry, 0, end);
-            carry.erase(0, end + 1);
+            if (end + 1 == carry.size()) {
+                carry.pop_back();
+                line.swap(carry);
+                carry.clear();
+            } else {
+                line.assign(carry, 0, end);
+                carry.erase(0, end + 1);
+            }
             return true;
         }
+        scanned = carry.size();
         const auto elapsed = GetTickCount64() - start;
         if (timeout_ms >= 0 && elapsed >= static_cast<DWORD>(timeout_ms)) return false;
         const auto wait = timeout_ms < 0 ? INFINITE : static_cast<DWORD>(timeout_ms) - static_cast<DWORD>(elapsed);

@@ -110,6 +110,7 @@ struct RtcLoopback::Impl : std::enable_shared_from_this<Impl> {
 
     void receive_frame(rtc::binary data, rtc::FrameInfo info) {
         if (data.empty()) return;
+        const auto received_at = Clock::now();
         {
             std::lock_guard lock(state);
             if (closed || !fault.empty()) return;
@@ -121,6 +122,7 @@ struct RtcLoopback::Impl : std::enable_shared_from_this<Impl> {
             frame.annex_b.resize(data.size());
             std::memcpy(frame.annex_b.data(), data.data(), data.size());
             frame.timestamp_90k = info.timestamp;
+            frame.received_at = received_at;
             queued_video_bytes += frame.annex_b.size();
             frames.push_back(std::move(frame));
         }

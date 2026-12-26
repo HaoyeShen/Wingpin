@@ -1,4 +1,8 @@
 #include "wpin_capture.hpp"
+
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+#include "wpin_turbojpeg.hpp"
+#endif
 #include "wpin_capture_apartment.hpp"
 #include "wpin_capture_image.hpp"
 #include "wpin_password_guard.hpp"
@@ -12,11 +16,23 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#include <tmmintrin.h>
+#if defined(__clang__)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+#endif
+
 #include <algorithm>
+#include <bit>
 #include <tuple>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 
@@ -24,11 +40,6 @@ namespace wpin::client {
 namespace {
 
 constexpr uint32_t kWatermarkMagic = 0x57505331u; // "WPS1"
-
-double steady_s() {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
-}
 
 std::string narrow_utf8(const std::wstring& w) {
     if (w.empty()) return {};
@@ -94,6 +105,55 @@ IWICImagingFactory* wic_factory() {
         CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()));
     }
     return factory.Get();
+}
+
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(PF_SSSE3_INSTRUCTIONS_AVAILABLE)
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("ssse3")))
+#endif
+void pack_bgra_blocks_ssse3(const uint8_t* source, uint8_t* output, size_t pixels) {
+    const auto bgr = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    for (; pixels >= 16; pixels -= 16, source += 64, output += 48) {
+        const auto a = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source)), bgr);
+        const auto b = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + 16)), bgr);
+        const auto c = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + 32)), bgr);
+        const auto d = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + 48)), bgr);
+        // The four packed 12-byte groups fill three 16-byte stores without writing beyond the block.
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output), _mm_or_si128(a, _mm_slli_si128(b, 12)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + 16),
+                        _mm_or_si128(_mm_srli_si128(b, 4), _mm_slli_si128(c, 8)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(output + 32),
+                        _mm_or_si128(_mm_srli_si128(c, 8), _mm_slli_si128(d, 4)));
+    }
+}
+#endif
+
+void pack_bgra_as_bgr(const uint8_t* source, uint8_t* output, size_t pixels) {
+    static_assert(std::endian::native == std::endian::little);
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(PF_SSSE3_INSTRUCTIONS_AVAILABLE)
+    static const bool ssse3 = IsProcessorFeaturePresent(PF_SSSE3_INSTRUCTIONS_AVAILABLE) != FALSE;
+    if (ssse3 && pixels >= 16) {
+        const auto bulk = pixels & ~size_t{15};
+        pack_bgra_blocks_ssse3(source, output, bulk);
+        source += bulk * 4;
+        output += bulk * 3;
+        pixels -= bulk;
+    }
+#endif
+    // Drop the alpha bytes of four BGRA pixels in three packed BGR words.
+    for (; pixels >= 4; pixels -= 4, source += 16, output += 12) {
+        uint32_t bgra[4];
+        std::memcpy(bgra, source, sizeof(bgra));
+        const uint32_t bgr[] = {
+            (bgra[0] & 0x00ffffffu) | (bgra[1] << 24),
+            ((bgra[1] >> 8) & 0xffffu) | (bgra[2] << 16),
+            ((bgra[2] >> 16) & 0xffu) | (bgra[3] << 8),
+        };
+        std::memcpy(output, bgr, sizeof(bgr));
+    }
+    for (; pixels != 0; --pixels, source += 4, output += 3) {
+        std::memcpy(output, source, 3);
+    }
 }
 
 struct WindowScale {
@@ -252,17 +312,34 @@ struct PrintWindowBitmap {
 
     template<class CheckWindow>
     bool capture(HWND hwnd, const RECT& wr, int w, int h, bool prefer_legacy, const CheckWindow& check_window,
-                 std::string& backend, double& captured_s) {
+                 std::string& backend, double& captured_s, PrintWindowTrace* trace) {
+        const auto dc_started = trace ? capture_detail::Clock::now() : capture_detail::Clock::time_point{};
         const HDC screen = GetDC(nullptr);
         if (!screen) return false;
         const HDC memory = CreateCompatibleDC(screen);
         ReleaseDC(nullptr, screen);
+        if (trace) trace->dc_ms = capture_detail::elapsed_ms(dc_started);
         if (!memory) return false;
 
         if (!ensure_dib(memory, w, h, bitmap, pixels, width, height)) {
             DeleteDC(memory);
             return false;
         }
+
+        const auto paint = [&](UINT flags) {
+            const auto started = capture_detail::Clock::now();
+            captured_s = capture_detail::seconds(started);
+            const bool painted = PrintWindow(hwnd, memory, flags) != FALSE;
+            const auto painted_at = trace ? capture_detail::Clock::now() : capture_detail::Clock::time_point{};
+            const bool flushed = GdiFlush() != FALSE;
+            if (trace) {
+                ++trace->attempts;
+                trace->flags = flags;
+                trace->paint_ms += capture_detail::elapsed_ms(started, painted_at);
+                trace->flush_ms += capture_detail::elapsed_ms(painted_at);
+            }
+            return painted && flushed;
+        };
 
         // Ordinary mode fast path for verified pure-Win32 DWM-framed windows:
         // keep exact non-client DWM frame from PW_RENDERFULLCONTENT (refreshed on any
@@ -279,11 +356,9 @@ struct PrintWindowBitmap {
                 const size_t cbytes = static_cast<size_t>(key.cw) * key.ch * 4;
                 std::memset(client_pixels, 0, cbytes);
                 constexpr UINT client_only = 0x00000001;
-                captured_s = steady_s();
-                const bool painted = PrintWindow(hwnd, memory, client_only) != FALSE;
-                const bool flushed = GdiFlush() != FALSE;
+                const bool painted = paint(client_only);
                 SelectObject(memory, old);
-                if (painted && flushed) {
+                if (painted) {
                     const size_t row_bytes = static_cast<size_t>(w) * 4;
                     const size_t crow_bytes = static_cast<size_t>(key.cw) * 4;
                     // Copy exact non-client border ring from chrome_base (top, bottom, left, right strips).
@@ -322,10 +397,7 @@ struct PrintWindowBitmap {
             constexpr UINT render_full_content = 0x00000002;
             const auto print = [&](UINT flags) {
                 backend = flags == render_full_content ? "PrintWindow" : "PrintWindow-Legacy";
-                captured_s = steady_s();
-                const bool painted = PrintWindow(hwnd, memory, flags) != FALSE;
-                const bool flushed = GdiFlush() != FALSE;
-                return painted && flushed;
+                return paint(flags);
             };
             ok = print(prefer_legacy ? 0 : render_full_content);
             if (!ok && (!prefer_legacy || check_window())) {
@@ -470,31 +542,167 @@ std::vector<WindowInfo> enumerate_windows() {
     return list;
 }
 
-bool compute_changed_rect(const uint8_t* prev_bgra, const uint8_t* next_bgra, int w, int h, int out_rect[4]) {
+namespace {
+
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__clang__)
+bool frame_row_avx2_available() {
+    if (__get_cpuid_max(0, nullptr) < 7) return false;
+    unsigned eax, ebx, ecx, edx;
+    __cpuid(1, eax, ebx, ecx, edx);
+    constexpr unsigned avx_state_bits = (1u << 26) | (1u << 27) | (1u << 28);
+    if ((ecx & avx_state_bits) != avx_state_bits) return false;
+
+    // XGETBV is legal after OSXSAVE is confirmed. The OS must enable both
+    // XMM and YMM state before any AVX instruction is executed.
+    unsigned xcr0_low, xcr0_high;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_low), "=d"(xcr0_high) : "c"(0));
+    if ((xcr0_low & 0x6u) != 0x6u) return false;
+
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    return (ebx & (1u << 5)) != 0;
+}
+
+__attribute__((target("avx2"), noinline))
+bool same_frame_row_avx2(const uint8_t* previous, const uint8_t* current, size_t bytes) {
+    size_t offset = 0;
+    for (; bytes - offset >= 128; offset += 128) {
+        const auto* a = previous + offset;
+        const auto* b = current + offset;
+        const auto d0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a)),
+                                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b)));
+        const auto d1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32)),
+                                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 32)));
+        const auto d2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 64)),
+                                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 64)));
+        const auto d3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 96)),
+                                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 96)));
+        const auto diff = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+        if (!_mm256_testz_si256(diff, diff)) return false;
+    }
+    return offset == bytes || std::memcmp(previous + offset, current + offset, bytes - offset) == 0;
+}
+#endif
+
+bool same_frame_row(const uint8_t* previous, const uint8_t* current, size_t bytes) {
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__clang__)
+    static const bool avx2_available = frame_row_avx2_available();
+    if (avx2_available && bytes >= 128) return same_frame_row_avx2(previous, current, bytes);
+#endif
+    size_t offset = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    // Windows x64 guarantees SSE2. This is also the MSVC baseline path,
+    // where AVX2 cannot be isolated with Clang's function target attribute.
+    const auto load = [](const uint8_t* p) {
+        return _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    };
+    const auto zero = _mm_setzero_si128();
+    for (; bytes - offset >= 64; offset += 64) {
+        const auto* a = previous + offset;
+        const auto* b = current + offset;
+        const auto first = _mm_or_si128(_mm_xor_si128(load(a), load(b)),
+                                       _mm_xor_si128(load(a + 16), load(b + 16)));
+        const auto second = _mm_or_si128(_mm_xor_si128(load(a + 32), load(b + 32)),
+                                        _mm_xor_si128(load(a + 48), load(b + 48)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(first, second), zero)) != 0xffff) return false;
+    }
+#endif
+    return offset == bytes || std::memcmp(previous + offset, current + offset, bytes - offset) == 0;
+}
+
+constexpr int kChangedPixelDelta = 18;
+
+#if defined(_M_X64) || defined(__x86_64__)
+unsigned changed_even_pixels(const uint8_t* previous, const uint8_t* current) {
+    // Each eight-byte sum covers one sampled RGB pixel. Alpha and the odd column are zeroed.
+    const auto rgb = _mm_set_epi32(0, 0x00ffffff, 0, 0x00ffffff);
+    const auto a = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(previous)), rgb);
+    const auto b = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(current)), rgb);
+    const auto sums = _mm_sad_epu8(a, b);
+    const auto changed = _mm_cmpgt_epi32(sums, _mm_set1_epi32(kChangedPixelDelta));
+    return static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(changed)));
+}
+#endif
+
+std::pair<int, int> changed_columns(const uint8_t* previous, const uint8_t* current, int width) {
+    const auto changed_pixel = [&](int x) {
+        const size_t byte = static_cast<size_t>(x) * 4;
+        const auto* a = previous + byte;
+        const auto* b = current + byte;
+        return std::abs(int(a[0]) - int(b[0])) + std::abs(int(a[1]) - int(b[1])) +
+               std::abs(int(a[2]) - int(b[2])) > kChangedPixelDelta;
+    };
+    const int last_sample = (width - 1) & ~1;
+    int first = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    const int vector_end = width & ~3;
+    const auto changed_block = [&](int x) {
+        const size_t byte = static_cast<size_t>(x) * 4;
+        return changed_even_pixels(previous + byte, current + byte);
+    };
+    for (; first < vector_end; first += 4) {
+        if (const auto lanes = changed_block(first)) {
+            first += std::countr_zero(lanes);
+            break;
+        }
+    }
+#endif
+    for (; first <= last_sample && !changed_pixel(first); first += 2) {
+        if (first == last_sample) return {-1, -1};
+    }
+    if (first > last_sample) return {-1, -1};
+
+#if defined(_M_X64) || defined(__x86_64__)
+    for (int x = last_sample; x >= vector_end && x > first; x -= 2) {
+        if (changed_pixel(x)) return {first, x};
+    }
+    for (int x = vector_end - 4; x >= (first & ~3); x -= 4) {
+        if (const auto lanes = changed_block(x)) return {first, x + int(std::bit_width(lanes)) - 1};
+    }
+    return {first, first};
+#else
+    int last = last_sample;
+    while (last > first && !changed_pixel(last)) last -= 2;
+    return {first, last};
+#endif
+}
+
+}  // namespace
+
+bool compute_changed_rect(const uint8_t* prev_bgra, const uint8_t* next_bgra, int w, int h, int out_rect[4],
+                          bool* identical) {
     if (!prev_bgra || !next_bgra || w <= 0 || h <= 0) {
+        if (identical) *identical = false;
         out_rect[0] = 0;
         out_rect[1] = 0;
         out_rect[2] = w;
         out_rect[3] = h;
         return true;
     }
-    int min_x = w, min_y = h, max_x = -1, max_y = -1;
-    // Stride-2 coarse scan for ultra-low CPU overhead (< 0.1ms on 720p).
-    for (int y = 0; y < h; y += 2) {
-        const uint8_t* pr = prev_bgra + static_cast<size_t>(y) * w * 4;
-        const uint8_t* nr = next_bgra + static_cast<size_t>(y) * w * 4;
-        for (int x = 0; x < w; x += 2) {
-            const uint8_t* a = pr + x * 4;
-            const uint8_t* b = nr + x * 4;
-            const int diff = std::abs(int(a[0]) - int(b[0])) + std::abs(int(a[1]) - int(b[1])) +
-                             std::abs(int(a[2]) - int(b[2]));
-            if (diff > 18) {
-                if (x < min_x) min_x = x;
-                if (y < min_y) min_y = y;
-                if (x > max_x) max_x = x;
-                if (y > max_y) max_y = y;
-            }
+    const auto row_bytes = static_cast<size_t>(w) * 4;
+    int first_row = 0;
+    if (identical) {
+        // Skip exactly equal blocks while preserving the even-row sampling grid.
+        constexpr int rows_per_block = 32;
+        while (first_row < h) {
+            const auto rows = std::min(rows_per_block, h - first_row);
+            const auto offset = static_cast<size_t>(first_row) * row_bytes;
+            if (std::memcmp(prev_bgra + offset, next_bgra + offset, rows * row_bytes) != 0) break;
+            first_row += rows;
         }
+        *identical = first_row == h;
+    }
+    int min_x = w, min_y = h, max_x = -1, max_y = -1;
+    for (int y = first_row; y < h; y += 2) {
+        const auto* pr = prev_bgra + static_cast<size_t>(y) * row_bytes;
+        const auto* nr = next_bgra + static_cast<size_t>(y) * row_bytes;
+        if (same_frame_row(pr, nr, row_bytes)) continue;
+
+        const auto [first_x, last_x] = changed_columns(pr, nr, w);
+        if (first_x < 0) continue;
+        min_x = std::min(min_x, first_x);
+        min_y = std::min(min_y, y);
+        max_x = std::max(max_x, last_x);
+        max_y = y;
     }
     if (max_x < min_x || max_y < min_y) {
         out_rect[0] = out_rect[1] = out_rect[2] = out_rect[3] = 0;
@@ -507,9 +715,25 @@ bool compute_changed_rect(const uint8_t* prev_bgra, const uint8_t* next_bgra, in
     return true;
 }
 
-std::vector<uint8_t> encode_bgra_jpeg(const uint8_t* bgra, int w, int h, float quality) {
+namespace {
+
+thread_local bool g_last_bgra_jpeg_used_turbo = false;
+
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+bool turbojpeg_enabled_for_capture() {
+    wchar_t value[8]{};
+    const DWORD len = GetEnvironmentVariableW(L"WPIN_JPEG_CODEC", value, static_cast<DWORD>(std::size(value)));
+    if (len > 0 && len < std::size(value) && _wcsicmp(value, L"wic") == 0) return false;
+    return true;
+}
+#endif
+
+std::vector<uint8_t> encode_bgra_jpeg_wic(const uint8_t* bgra, int w, int h, float quality) {
+    if (!bgra || w <= 0 || h <= 0) return {};
+    const auto pixel_count = static_cast<uint64_t>(w) * h;
+    if (pixel_count > std::numeric_limits<UINT>::max() / 3) return {};
     auto* f = wic_factory();
-    if (!f || !bgra || w <= 0 || h <= 0) return {};
+    if (!f) return {};
     ComPtr<IStream> mem;
     if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, mem.GetAddressOf()))) return {};
     ComPtr<IWICBitmapEncoder> enc;
@@ -535,13 +759,9 @@ std::vector<uint8_t> encode_bgra_jpeg(const uint8_t* bgra, int w, int h, float q
     WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
     if (FAILED(frame->SetPixelFormat(&fmt)) || !IsEqualGUID(fmt, GUID_WICPixelFormat24bppBGR)) return {};
     thread_local std::vector<uint8_t> bgr;
-    bgr.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
-    for (int i = 0, total = w * h; i < total; ++i) {
-        bgr[i * 3 + 0] = bgra[i * 4 + 0];
-        bgr[i * 3 + 1] = bgra[i * 4 + 1];
-        bgr[i * 3 + 2] = bgra[i * 4 + 2];
-    }
-    if (FAILED(frame->WritePixels(static_cast<UINT>(h), static_cast<UINT>(w * 3), static_cast<UINT>(bgr.size()),
+    bgr.resize(static_cast<size_t>(pixel_count) * 3);
+    pack_bgra_as_bgr(bgra, bgr.data(), static_cast<size_t>(pixel_count));
+    if (FAILED(frame->WritePixels(static_cast<UINT>(h), static_cast<UINT>(w) * 3, static_cast<UINT>(bgr.size()),
                                   bgr.data())) ||
         FAILED(frame->Commit()) || FAILED(enc->Commit())) {
         return {};
@@ -555,6 +775,39 @@ std::vector<uint8_t> encode_bgra_jpeg(const uint8_t* bgra, int w, int h, float q
     if (!bytes) return {};
     struct Unlock { HGLOBAL handle; ~Unlock() { GlobalUnlock(handle); } } unlock{storage};
     return {bytes, bytes + static_cast<size_t>(st.cbSize.QuadPart)};
+}
+
+}  // namespace
+
+std::vector<uint8_t> encode_bgra_jpeg(const uint8_t* bgra, int w, int h, float quality) {
+    g_last_bgra_jpeg_used_turbo = false;
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+    // Use thread-local TurboJPEG by default (1.8x-2.2x faster on software render,
+    // identical quality/bytes); fall back to WIC on failure or WPIN_JPEG_CODEC=wic.
+    if (turbojpeg_enabled_for_capture()) {
+        auto encoded = capture_detail::encode_turbojpeg(bgra, w, h, quality);
+        if (!encoded.empty()) {
+            g_last_bgra_jpeg_used_turbo = true;
+            return encoded;
+        }
+    }
+#endif
+    return encode_bgra_jpeg_wic(bgra, w, h, quality);
+}
+
+std::vector<uint8_t> encode_realtime_jpeg(const uint8_t* bgra, int w, int h, float quality,
+                                        CaptureTiming& timing) {
+    timing.jpeg_turbo_applied = false;
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+    if (turbojpeg_enabled_for_capture()) {
+        auto encoded = capture_detail::encode_turbojpeg(bgra, w, h, quality);
+        if (!encoded.empty()) {
+            timing.jpeg_turbo_applied = true;
+            return encoded;
+        }
+    }
+#endif
+    return encode_bgra_jpeg_wic(bgra, w, h, quality);
 }
 
 bool crop_jpeg_roi_wic(const std::vector<uint8_t>& jpeg, const int rect[4], int full_w, int full_h,
@@ -602,6 +855,7 @@ struct SingleWindowCapturer::Impl {
     float jpeg_quality = 0.72f;
     uint32_t seq = 0;
     capture_detail::ImageHistory history;
+    bool last_jpeg_turbo = false;
     PrintWindowBitmap print_window;
     WindowScale scale;
     std::vector<uint8_t> raw_bgra;
@@ -668,7 +922,8 @@ bool SingleWindowCapturer::read_seq_watermark(const uint8_t* bgra, int w, int h,
     return true;
 }
 
-bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, bool keep_bgra) {
+bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, bool keep_bgra,
+                                        bool measure_for_test) {
     out = {};
     const auto preflight_started = capture_detail::Clock::now();
     HWND hwnd = impl_->target;
@@ -694,10 +949,20 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
         return GetWindowThreadProcessId(hwnd, &pid) && pid == impl_->target_pid && IsWindowVisible(hwnd) &&
                !IsIconic(hwnd) && GetWindowRect(hwnd, &bounds) && EqualRect(&wr, &bounds);
     };
-    const auto inspect_masks = [&](std::vector<MaskRect>& regions) {
+    const auto inspect_masks = [&](std::vector<MaskRect>& regions, MaskScanTrace& trace) {
         if (!impl_->mask_provider) return check_window();
         std::string detail;
-        if (!impl_->mask_provider(hwnd, regions, detail)) {
+        const auto scan = [&] { return impl_->mask_provider(hwnd, regions, detail); };
+        const auto measured_scan = [&] {
+            struct RestoreTrace {
+                MaskScanTrace* previous;
+                ~RestoreTrace() { capture_detail::mask_scan_trace = previous; }
+            };
+            const RestoreTrace restore{capture_detail::mask_scan_trace};
+            capture_detail::mask_scan_trace = &trace;
+            return scan();
+        };
+        if (!(measure_for_test ? measured_scan() : scan())) {
             out.hold_reason = detail.empty() ? "privacy_check_failed" : detail;
             return false;
         }
@@ -712,7 +977,7 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
     };
     auto& masks = impl_->masks;
     masks.clear();
-    if (!inspect_masks(masks)) return privacy_hold();
+    if (!inspect_masks(masks, out.timing.pre_mask_scan)) return privacy_hold();
 
     const int w = wr.right - wr.left;
     const int h = wr.bottom - wr.top;
@@ -741,7 +1006,8 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
         raw = impl_->raw_bgra.data();
         impl_->backend = "WGC";
     } else if (impl_->print_window.capture(hwnd, wr, w, h, impl_->low_latency_window, check_window,
-                                           impl_->backend, captured_s)) {
+                                           impl_->backend, captured_s,
+                                           measure_for_test ? &out.timing.print_window : nullptr)) {
         raw = impl_->print_window.pixels;
     } else if (!prefer_wgc && impl_->wgc.read(hwnd, wr, impl_->raw_bgra, captured_s)) {
         if (impl_->raw_bgra.size() != raw_bytes) return privacy_hold();
@@ -762,16 +1028,24 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
         after.clear();
         const auto tuple = [](const MaskRect& r) { return std::tie(r.x, r.y, r.w, r.h); };
         const auto order = [&](const MaskRect& a, const MaskRect& b) { return tuple(a) < tuple(b); };
-        if (!inspect_masks(after) || masks.size() != after.size()) return privacy_hold();
+        if (!inspect_masks(after, out.timing.post_mask_scan) || masks.size() != after.size()) return privacy_hold();
         std::sort(masks.begin(), masks.end(), order);
         std::sort(after.begin(), after.end(), order);
         if (!std::equal(masks.begin(), masks.end(), after.begin(), [&](const MaskRect& a, const MaskRect& b) {
                 return tuple(a) == tuple(b);
             })) return privacy_hold();
     }
-    out.timing.privacy_ms = capture_detail::elapsed_ms(preflight_started, pixels_started) +
-                            capture_detail::elapsed_ms(pixels_finished);
+    const auto pre_privacy_ms = capture_detail::elapsed_ms(preflight_started, pixels_started);
+    const auto post_privacy_ms = capture_detail::elapsed_ms(pixels_finished);
+    out.timing.privacy_ms = pre_privacy_ms + post_privacy_ms;
     out.timing.capture_ms = capture_detail::elapsed_ms(pixels_started, pixels_finished);
+    if (measure_for_test) {
+        out.timing.pre_privacy_ms = pre_privacy_ms;
+        out.timing.post_privacy_ms = post_privacy_ms;
+        out.timing.pixels_started_s = capture_detail::seconds(pixels_started);
+        out.timing.pixels_finished_s = capture_detail::seconds(pixels_finished);
+        out.timing.actual_source_s = captured_s;
+    }
 
     // Apply solid black privacy masks over all detected password fields (+4px safety margin).
     for (auto& m : masks) {
@@ -824,6 +1098,12 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
     out.capture_backend = impl_->backend;
 
     impl_->history.prepare(out, final_ptr, encode_jpeg, impl_->jpeg_quality);
+    if (!encode_jpeg || out.jpeg.empty()) {
+        impl_->last_jpeg_turbo = false;
+    } else if (!out.timing.jpeg_reused) {
+        impl_->last_jpeg_turbo = g_last_bgra_jpeg_used_turbo;
+    }
+    out.timing.jpeg_turbo_applied = encode_jpeg && impl_->last_jpeg_turbo && !out.jpeg.empty();
     if (movable) impl_->history.store(out, *movable, keep_bgra);
     else impl_->history.store(out, final_ptr, keep_bgra);
     return true;

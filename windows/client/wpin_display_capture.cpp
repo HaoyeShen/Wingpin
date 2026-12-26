@@ -287,11 +287,14 @@ bool collect(const RECT& display, std::vector<Window>& windows, const std::vecto
     return EnumWindows(collect_window, reinterpret_cast<LPARAM>(&scan)) != FALSE;
 }
 
-bool gather_masks(const RECT& display, const std::vector<Window>& windows, std::vector<RECT>& out) {
+bool gather_masks(const RECT& display, const std::vector<Window>& windows, std::vector<RECT>& out,
+                  std::atomic<uint32_t>* window_index_for_test) {
     out.clear();
     std::vector<MaskRect> local;
     std::string detail;
+    uint32_t window_index = 0;
     for (const auto& window : windows) {
+        if (window_index_for_test) window_index_for_test->store(++window_index, std::memory_order_relaxed);
         if (window.owned) {
             out.push_back(window.extent);
         } else {
@@ -408,6 +411,8 @@ struct SingleDisplayCapturer::Impl {
     float jpeg_quality = 0.72f;
     std::mutex overlay_mu;
     std::vector<HWND> decorative_overlays;
+    std::atomic<const char*> capture_stage{"not_started"};
+    std::atomic<uint32_t> capture_window_index{0};
 };
 
 SingleDisplayCapturer::SingleDisplayCapturer() : impl_(std::make_unique<Impl>()) {}
@@ -501,17 +506,34 @@ bool is_transient_display_race(const char* reason) {
            std::strcmp(reason, "display_window_masks_changed") == 0;
 }
 
-bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, bool keep_bgra) {
+const char* SingleDisplayCapturer::capture_stage_for_test() const {
+    return impl_->capture_stage.load(std::memory_order_acquire);
+}
+
+uint32_t SingleDisplayCapturer::capture_window_index_for_test() const {
+    return impl_->capture_window_index.load(std::memory_order_relaxed);
+}
+
+bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, bool keep_bgra,
+                                          bool record_stage_for_test) {
     out = {};
     const auto preflight_started = capture_detail::Clock::now();
+    auto* const window_index_for_test = record_stage_for_test ? &impl_->capture_window_index : nullptr;
+    const auto record_stage = [&](const char* stage) {
+        if (!record_stage_for_test) return;
+        window_index_for_test->store(0, std::memory_order_relaxed);
+        impl_->capture_stage.store(stage, std::memory_order_release);
+    };
     const auto hold = [&](const char* reason) {
         out = {};
         out.privacy_held = true;
         out.hold_reason = reason;
+        record_stage("release_held_resources");
         release_capture_resources();
         return false;
     };
     RECT display{};
+    record_stage("target_preflight");
     if (const auto* reason = target_failure(display)) return hold(reason);
     auto& initial = impl_->initial;
     auto& before_pixels = impl_->before_pixels;
@@ -530,14 +552,19 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
     const char* race_reason = nullptr;
     for (int attempt = 0; attempt < 6; ++attempt) {
         race_reason = nullptr;
+        record_stage("snapshot_overlays");
         std::vector<HWND> overlays;
         {
             std::lock_guard lock(impl_->overlay_mu);
             overlays = impl_->decorative_overlays;
         }
+        record_stage("collect_initial_windows");
         if (!collect(display, initial, overlays)) return hold("display_window_enumeration_failed");
-        if (!gather_masks(display, initial, masks)) return hold("display_window_privacy_check_failed");
+        record_stage("scan_pre_capture_masks");
+        if (!gather_masks(display, initial, masks, window_index_for_test))
+            return hold("display_window_privacy_check_failed");
         RECT checked{};
+        record_stage("recheck_before_pixels");
         if (const auto* reason = target_failure(checked)) return hold(reason);
         if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
         if (!collect(display, before_pixels, overlays)) return hold("display_pre_capture_window_enumeration_failed");
@@ -545,10 +572,12 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
             race_reason = reason;
         } else {
             input_order_confirmed = collect_z_order(before_pixels, before_order);
+            record_stage("capture_pixels");
             pixels_started = capture_detail::Clock::now();
             captured_s = 0.0;
             if (!impl_->bitmap.copy(display, captured_s)) return hold("display_capture_failed");
             pixels_finished = capture_detail::Clock::now();
+            record_stage("recheck_after_pixels");
             if (!collect(display, observed, overlays)) return hold("display_post_capture_window_enumeration_failed");
             if (const auto* reason = window_change_reason(window_change(initial, observed), WindowCheck::after_pixels)) {
                 race_reason = reason;
@@ -557,7 +586,10 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
                                         same_window_order(before_order, observed_order);
                 if (const auto* reason = target_failure(checked)) return hold(reason);
                 if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
-                if (!gather_masks(display, observed, observed_masks)) return hold("display_post_capture_window_privacy_check_failed");
+                record_stage("scan_post_capture_masks");
+                if (!gather_masks(display, observed, observed_masks, window_index_for_test))
+                    return hold("display_post_capture_window_privacy_check_failed");
+                record_stage("validate_masks_and_windows");
                 if (!collect(display, observed, overlays)) return hold("display_post_mask_window_enumeration_failed");
                 if (const auto* reason = window_change_reason(window_change(initial, observed), WindowCheck::after_masks)) {
                     race_reason = reason;
@@ -573,6 +605,7 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
             }
         }
         if (race_reason && is_transient_display_race(race_reason) && attempt < 5) {
+            record_stage("retry_window_change");
             Sleep(16);
             continue;
         }
@@ -583,6 +616,7 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
                             capture_detail::elapsed_ms(pixels_finished);
     out.timing.capture_ms = capture_detail::elapsed_ms(pixels_started, pixels_finished);
 
+    record_stage("apply_masks");
     const int width = display.right - display.left, height = display.bottom - display.top;
     out.win_x = display.left;
     out.win_y = display.top;
@@ -619,15 +653,19 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
     out.dpi_scale = impl_->bound.dpi_x / 96.0;
     out.captured_s = captured_s;
     out.capture_backend = "Display-GDI";
+    record_stage("prepare_frame");
     impl_->history.prepare(out, final_pixels, encode_jpeg, impl_->jpeg_quality);
     if (encode_jpeg && out.jpeg.empty()) return hold("display_jpeg_failed");
+    record_stage("verify_final_target");
     const auto verify_started = capture_detail::Clock::now();
     if (const auto* reason = target_failure(checked)) return hold(reason);
     if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
     out.timing.privacy_ms += capture_detail::elapsed_ms(verify_started);
     out.seq = ++impl_->sequence;
+    record_stage("store_frame");
     if (scaled) impl_->history.store(out, impl_->scaled_bgra, keep_bgra);
     else impl_->history.store(out, final_pixels, keep_bgra);
+    record_stage("frame_ready");
     return true;
 }
 

@@ -18,6 +18,7 @@ enum class RtcEndpoint { Sender, Receiver };
 struct RtcH264Frame {
     std::vector<uint8_t> annex_b;
     uint32_t timestamp_90k = 0;
+    std::chrono::steady_clock::time_point received_at;
 };
 
 // A WebRTC peer pair confined to IPv4 loopback. Video travels from Sender to

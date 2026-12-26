@@ -548,20 +548,19 @@ void refresh_clients(AppState& s) {
     s.clients = discover_clients(ecu::win::utf8((ecu::win::executable_dir() / L"ecu-mcp.exe").native()));
 }
 
+int find_window_selection(const std::vector<WindowInfo>& windows, uint64_t hwnd, uint32_t pid) {
+    const auto match = std::find_if(windows.begin(), windows.end(), [&](const WindowInfo& window) {
+        return window.hwnd == hwnd && window.pid == pid;
+    });
+    return match == windows.end() ? -1 : static_cast<int>(match - windows.begin());
+}
+
 void refresh_windows(AppState& s) {
     const auto prior = s.selected_win >= 0 && s.selected_win < static_cast<int>(s.windows.size())
-        ? std::optional(s.windows[s.selected_win]) : std::nullopt;
+        ? std::optional(std::pair{s.windows[s.selected_win].hwnd, s.windows[s.selected_win].pid}) : std::nullopt;
     s.windows = enumerate_windows();
-    s.selected_win = -1;
-    s.window_page = 0;
-    if (!prior) return;
-    for (size_t i = 0; i < s.windows.size(); ++i) {
-        if (s.windows[i].hwnd == prior->hwnd && s.windows[i].pid == prior->pid) {
-            s.selected_win = static_cast<int>(i);
-            s.window_page = s.selected_win / kWindowsPerPage;
-            break;
-        }
-    }
+    s.selected_win = prior ? find_window_selection(s.windows, prior->first, prior->second) : -1;
+    s.window_page = s.selected_win < 0 ? 0 : s.selected_win / kWindowsPerPage;
 }
 
 void clear_shortcut_talk(AppState& s) {

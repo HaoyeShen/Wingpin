@@ -675,6 +675,101 @@ HotkeyProbe probe_hotkey_conflict(HWND owner, const WNDCLASSW& window_class) {
     return {"passed", conflict_error};
 }
 
+constexpr int kSelfTestMicrobenchSamples = 60;
+constexpr int kSelfTestMicrobenchWarmup = 3;
+
+void add_self_test_timings(ecu::json::Value& report, const std::vector<double>& ms) {
+    report["samples"] = static_cast<int64_t>(ms.size());
+    if (!ms.empty()) {
+        report["p50_ms"] = pct(ms, 50);
+        report["p95_ms"] = pct(ms, 95);
+    }
+}
+
+ecu::json::Value benchmark_window_selection() {
+    constexpr int window_count = 64;
+    constexpr int calls_per_sample = 256;
+    std::vector<WindowInfo> windows(window_count);
+    for (int i = 0; i < window_count; ++i) {
+        windows[i].hwnd = static_cast<uint64_t>(100 + i);
+        windows[i].pid = static_cast<uint32_t>(1000 + i);
+    }
+    const auto& selected = windows.back();
+    // Keep the compiler from hoisting calls on this fixed fixture out of the timed loop.
+    decltype(&find_window_selection) volatile find = find_window_selection;
+    const auto run_case = [&](uint32_t pid, int expected) {
+        std::vector<double> ms;
+        ms.reserve(kSelfTestMicrobenchSamples);
+        bool correct = true;
+        for (int i = -kSelfTestMicrobenchWarmup; i < kSelfTestMicrobenchSamples; ++i) {
+            const auto started = std::chrono::steady_clock::now();
+            for (int call = 0; call < calls_per_sample; ++call) {
+                correct &= find(windows, selected.hwnd, pid) == expected;
+            }
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - started;
+            if (i >= 0) ms.push_back(elapsed.count() / calls_per_sample);
+        }
+        auto report = ecu::json::Value::object();
+        report["ok"] = correct;
+        add_self_test_timings(report, ms);
+        return report;
+    };
+    auto report = ecu::json::Value::object();
+    report["windows"] = window_count;
+    report["calls_per_sample"] = calls_per_sample;
+    report["last_hit"] = run_case(selected.pid, window_count - 1);
+    report["same_hwnd_wrong_pid"] = run_case(selected.pid + 1, -1);
+    return report;
+}
+
+ecu::json::Value benchmark_history_refresh() {
+    constexpr int history_count = 100;
+    AppState s;
+    s.anim.enabled = false;
+    s.theme = ThemeMode::Light;
+    s.lang = Lang::En;
+    s.tab = Tab::History;
+    const auto now = std::time(nullptr);
+    for (int i = 0; i < history_count; ++i) {
+        s.history.push_back((i % 2 == 0 ? "done\nReview REPORT " : "failed\nRead notes ") + std::to_string(i));
+        s.history_times.push_back(now - i * 60);
+    }
+    auto report = ecu::json::Value::object();
+    report["history_records"] = history_count;
+    report["surface"] = "offscreen";
+    const bool ready = s.main_surf.init(nullptr, kWinW, kWinH, false, false, true);
+    const auto run_case = [&](const char* filter, size_t expected_matches) {
+        s.history_search = filter;
+        const auto matches = dashboard_history_matches(s).size();
+        std::vector<double> ms;
+        ms.reserve(kSelfTestMicrobenchSamples);
+        int reused = 0;
+        FrameStats stats{};
+        if (ready && matches == expected_matches) {
+            for (int i = -kSelfTestMicrobenchWarmup; i < kSelfTestMicrobenchSamples; ++i) {
+                CommandList list;
+                const auto started = std::chrono::steady_clock::now();
+                build_main_ui(s, list, kWinW, kWinH);
+                if (!s.main_surf.render_panel(std::move(list), &stats)) break;
+                const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - started;
+                if (i < 0) continue;
+                ms.push_back(elapsed.count());
+                if (stats.reused) ++reused;
+            }
+        }
+        auto result = ecu::json::Value::object();
+        result["ok"] = ms.size() == kSelfTestMicrobenchSamples;
+        result["matches"] = static_cast<int64_t>(matches);
+        result["reused"] = reused;
+        if (!ms.empty()) result["gfx_backend"] = stats.backend_name();
+        add_self_test_timings(result, ms);
+        return result;
+    };
+    report["empty_filter"] = run_case("", history_count);
+    report["case_insensitive_filter"] = run_case("report", history_count / 2);
+    return report;
+}
+
 int run_self_test(const std::wstring& out_dir_w) {
     fs::path out_dir(out_dir_w);
     std::error_code ec;
@@ -945,6 +1040,8 @@ int run_self_test(const std::wstring& out_dir_w) {
     rep["repeated_panel_reused"] = static_cast<int64_t>(repeated_panel_us.size());
     if (!repeated_panel_us.empty()) rep["repeated_panel_reuse_p95_ms"] = pct(repeated_panel_us, 95) / 1000.0;
     rep["samples"] = static_cast<int64_t>(total_us.size());
+    rep["window_selection_benchmark"] = benchmark_window_selection();
+    rep["history_refresh_benchmark"] = benchmark_history_refresh();
     const std::string out_json = ecu::json::dump(rep) + "\n";
     ecu::win::atomic_write(out_dir / L"result.json", out_json);
     printf("%s", out_json.c_str());

@@ -13,6 +13,7 @@ int main() { return 0; }
 #include "ecu_json.hpp"
 #include "ecu_win.hpp"
 
+#include <dxgi.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -32,8 +33,11 @@ int main() { return 0; }
 #include <fstream>
 #include <future>
 #include <iomanip>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -42,15 +46,49 @@ using namespace wpin::client;
 
 namespace {
 
-bool is_server_2012_r2() {
+std::optional<OSVERSIONINFOEXW> windows_version() {
     using GetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
     const auto module = GetModuleHandleW(L"ntdll.dll");
     const auto get_version = module ? reinterpret_cast<GetVersion>(GetProcAddress(module, "RtlGetVersion")) : nullptr;
     OSVERSIONINFOEXW version{};
     version.dwOSVersionInfoSize = sizeof(version);
-    return get_version && get_version(reinterpret_cast<OSVERSIONINFOW*>(&version)) == 0 &&
-           version.dwMajorVersion == 6 && version.dwMinorVersion == 3 &&
-           (version.wProductType == VER_NT_SERVER || version.wProductType == VER_NT_DOMAIN_CONTROLLER);
+    if (!get_version || get_version(reinterpret_cast<OSVERSIONINFOW*>(&version)) != 0) return {};
+    return version;
+}
+
+bool is_server_2012_r2() {
+    const auto version = windows_version();
+    return version && version->dwMajorVersion == 6 && version->dwMinorVersion == 3 &&
+           (version->wProductType == VER_NT_SERVER || version->wProductType == VER_NT_DOMAIN_CONTROLLER);
+}
+
+// Record the test session and GPU inventory, without assuming the first GPU
+// was used by a particular capture backend.
+ecu::json::Value benchmark_environment() {
+    auto info = ecu::json::Value::object();
+    if (const auto version = windows_version()) {
+        info["os_build"] = static_cast<int64_t>(version->dwBuildNumber);
+        info["os_workstation"] = version->wProductType == VER_NT_WORKSTATION;
+    }
+    info["remote_session"] = GetSystemMetrics(SM_REMOTESESSION) != 0;
+    info["per_app_audio_supported"] = WindowMovieRecorder::is_per_app_audio_supported();
+    auto adapters = ecu::json::Value::array();
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+        for (UINT i = 0; ; ++i) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+            if (FAILED(factory->EnumAdapters1(i, adapter.GetAddressOf()))) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc))) continue;
+            auto entry = ecu::json::Value::object();
+            entry["name"] = ecu::win::utf8(desc.Description);
+            entry["software"] = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            entry["dedicated_memory_bytes"] = static_cast<int64_t>(desc.DedicatedVideoMemory);
+            adapters.as_array().push_back(std::move(entry));
+        }
+    }
+    info["dxgi_adapters"] = std::move(adapters);
+    return info;
 }
 
 bool is_legacy_low_latency_capture(const SessionSnapshot& frame) {
@@ -140,12 +178,21 @@ struct ScreenFixture {
         return field && field->is_int() ? field->as_int() : -1;
     }
 
-    std::optional<POINT> control_point(int id) const {
+    std::optional<POINT> owned_control_center(int id) const {
         const auto child = GetDlgItem(window, id);
-        RECT r{};
-        if (!child || !IsWindowVisible(child) || !GetWindowRect(child, &r)) return {};
-        const POINT point{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-        if (WindowFromPoint(point) != child) return {};
+        DWORD child_pid = 0;
+        RECT bounds{}, r{};
+        if (!child || !pid || !GetWindowThreadProcessId(child, &child_pid) || child_pid != pid ||
+            GetAncestor(child, GA_ROOT) != window || !IsWindowVisible(child) ||
+            !GetWindowRect(window, &bounds) || !GetWindowRect(child, &r) || IsRectEmpty(&r)) return {};
+        const POINT point{r.left + (r.right - r.left) / 2, r.top + (r.bottom - r.top) / 2};
+        if (!PtInRect(&bounds, point)) return {};
+        return point;
+    }
+
+    std::optional<POINT> control_point(int id) const {
+        const auto point = owned_control_center(id);
+        if (!point || WindowFromPoint(*point) != GetDlgItem(window, id)) return {};
         return point;
     }
 };
@@ -192,7 +239,7 @@ std::optional<ecu::json::Value> screen_request(int port, const ecu::json::Value&
 }
 
 std::optional<int64_t> observe_screen_sequence(int port, const SessionSnapshot& frame, int64_t minimum_sequence,
-                                               HANDLE stop, std::string& detail) {
+                                               HANDLE stop, std::string& detail, int64_t& observed_sequence) {
     auto request = ecu::json::Value::object();
     request["op"] = "observe";
     request["if_seq"] = minimum_sequence - 1;
@@ -205,6 +252,7 @@ std::optional<int64_t> observe_screen_sequence(int port, const SessionSnapshot& 
         return {};
     }
     const auto* sequence = value->get("seq");
+    if (sequence && sequence->is_int()) observed_sequence = sequence->as_int();
     const auto* frame_width = value->get("width");
     const auto* frame_height = value->get("height");
     if (!frame_width || frame_width->as_int() != frame.width || !frame_height || frame_height->as_int() != frame.height) {
@@ -280,6 +328,14 @@ bool black_screen_patch(const SessionSnapshot& frame, POINT center) {
     return true;
 }
 
+std::optional<bool> capture_mta_override_for_bench() {
+    wchar_t apartment[4]{};
+    if (GetEnvironmentVariableW(L"WPIN_BENCH_CAPTURE_APARTMENT", apartment, 4) != 3) return {};
+    if (_wcsicmp(apartment, L"mta") == 0) return true;
+    if (_wcsicmp(apartment, L"sta") == 0) return false;
+    return {};
+}
+
 int screen_benchmark(const fs::path& out, bool low_latency_window) {
     auto report = ecu::json::Value::object();
     if (low_latency_window) report["low_latency_window_ignored_for_display"] = false;
@@ -309,15 +365,29 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
     constexpr int step_one = 101;
     constexpr int step_two = 102;
     constexpr int password_edit = 202;
-    if (!a.control_point(step_one) || !b.control_point(step_one) || a.stage() != 0 || b.stage() != 0)
+    if (!wait_for(2500, [&] {
+        return a.stage() == 0 && b.stage() == 0 && a.control_point(step_one) && b.control_point(step_one);
+    })) {
+        const auto describe_fixture = [&](const ScreenFixture& fixture) {
+            auto info = ecu::json::Value::object();
+            info["stage"] = fixture.stage();
+            info["button_exists"] = GetDlgItem(fixture.window, step_one) != nullptr;
+            info["button_hit"] = fixture.control_point(step_one).has_value();
+            return info;
+        };
+        report["fixture_a"] = describe_fixture(a);
+        report["fixture_b"] = describe_fixture(b);
         return finish(2, "fixture_not_ready");
+    }
 
     const auto& first = GetForegroundWindow() == a.window ? a : b;
     const auto& second = first.window == a.window ? b : a;
     SetForegroundWindow(first.window);
-    ClientSession session;
+    std::mutex stop_reason_mu;
     std::string stop_reason;
+    ClientSession session;
     session.on_emergency_stop = [&](const std::string& why) {
+        std::lock_guard lock(stop_reason_mu);
         if (stop_reason.empty()) stop_reason = why;
     };
     SessionConfig config;
@@ -325,21 +395,53 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
     config.drive_allowed = true;
     config.max_edge = 1280;
     config.low_latency_window = low_latency_window;
+    config.record_frame_backend_for_test = true;
+    config.capture_mta_for_test = capture_mta_override_for_bench();
+    report["display_capture_apartment"] = config.capture_mta_for_test.value_or(true) ? "MTA" : "STA";
     std::string error;
     if (!session.start_display(monitor, config, error)) {
         report["detail"] = error;
         return finish(1, "start_display");
     }
-    if (!wait_for(8000, [&] {
+    const auto capture_diagnostics = [](const SessionSnapshot& frame) {
+        auto diagnostics = ecu::json::Value::object();
+        diagnostics["display_capture_attempts"] = static_cast<int64_t>(frame.display_capture_attempts);
+        diagnostics["display_capture_completions"] = static_cast<int64_t>(frame.display_capture_completions);
+        diagnostics["display_capture_last_transient"] = frame.display_capture_last_transient;
+        diagnostics["display_capture_stage"] = std::string(frame.display_capture_stage);
+        diagnostics["display_capture_window_index"] = static_cast<int64_t>(frame.display_capture_window_index);
+        return diagnostics;
+    };
+    const auto describe_session = [](const SessionSnapshot& frame) {
+        auto state = ecu::json::Value::object();
+        state["connected"] = frame.connected;
+        state["paused"] = frame.paused;
+        state["status"] = frame.status;
+        state["last_seq"] = static_cast<int64_t>(frame.last_seq);
+        return state;
+    };
+    const auto first_frame_started = session.snapshot(false);
+    bool ever_connected = first_frame_started.connected;
+    const bool first_frame_ready = wait_for(8000, [&] {
         const auto s = session.snapshot(false);
+        ever_connected |= s.connected;
         return s.connected && s.last_seq && s.capture_backend == "Display-GDI" && !s.privacy_held;
-    })) {
-        const auto s = session.snapshot(false);
-        report["capture_backend"] = s.capture_backend;
-        report["hold_reason"] = s.hold_reason;
+    });
+    const auto first_frame = session.snapshot(false);
+    auto initial_diagnostics = capture_diagnostics(first_frame);
+    initial_diagnostics["started"] = describe_session(first_frame_started);
+    initial_diagnostics["finished"] = describe_session(first_frame);
+    initial_diagnostics["ever_connected"] = ever_connected || first_frame.connected;
+    {
+        std::lock_guard lock(stop_reason_mu);
+        initial_diagnostics["stop_reason"] = stop_reason;
+    }
+    report["first_frame_diagnostics"] = std::move(initial_diagnostics);
+    if (!first_frame_ready) {
+        report["capture_backend"] = first_frame.capture_backend;
+        report["hold_reason"] = first_frame.hold_reason;
         return finish(1, "first_frame");
     }
-    const auto first_frame = session.snapshot(false);
     report["capture_backend"] = first_frame.capture_backend;
     report["frame_width"] = first_frame.width;
     report["frame_height"] = first_frame.height;
@@ -366,18 +468,28 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
         int64_t minimum_sequence = last_click_sequence + 1;
         std::string last_observe = "hub_observe_not_started";
         std::string last_privacy_reason;
+        int64_t last_hub_seq = 0;
+        uint32_t last_client_seq = 0;
         const auto observation_report = [&] {
             report[std::string(detail) + "_last_observe"] = last_observe;
+            report[std::string(detail) + "_minimum_seq"] = minimum_sequence;
+            report[std::string(detail) + "_last_hub_seq"] = last_hub_seq;
+            report[std::string(detail) + "_last_client_seq"] = static_cast<int64_t>(last_client_seq);
             if (!last_privacy_reason.empty()) report[std::string(detail) + "_last_privacy_reason"] = last_privacy_reason;
             report[std::string(detail) + "_observe_wait_ms"] = static_cast<int64_t>(GetTickCount64() - started);
+            report[std::string(detail) + "_display_capture"] = capture_diagnostics(session.snapshot(false));
         };
         // connect_pipe can spend up to 1.8 seconds on a busy local pipe.
         // Leave that budget at the deadline, and cancel pending read/write with the timer.
         while (GetTickCount64() - started < observe_limit_ms - 1800) {
             const auto frame = session.snapshot(false);
+            last_client_seq = frame.last_seq;
             if (frame.paused || !frame.connected) {
                 report[detail] = frame.paused ? "client_paused_before_click" : "client_disconnected_before_click";
-                if (!stop_reason.empty()) report[std::string(detail) + "_stop_reason"] = stop_reason;
+                {
+                    std::lock_guard lock(stop_reason_mu);
+                    if (!stop_reason.empty()) report[std::string(detail) + "_stop_reason"] = stop_reason;
+                }
                 if (!frame.hold_reason.empty()) report[std::string(detail) + "_hold_reason"] = frame.hold_reason;
                 observation_report();
                 return false;
@@ -388,7 +500,8 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
                 Sleep(20);
                 continue;
             }
-            const auto seq = observe_screen_sequence(session.hub_port(), frame, minimum_sequence, deadline.h, last_observe);
+            const auto seq = observe_screen_sequence(session.hub_port(), frame, minimum_sequence, deadline.h,
+                                                     last_observe, last_hub_seq);
             if (!seq) {
                 Sleep(20);
                 continue;
@@ -420,6 +533,7 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
                     return true;
                 }
                 report[detail] = "fixture_state_did_not_change_after_click";
+                report[std::string(detail) + "_display_capture"] = capture_diagnostics(session.snapshot(false));
                 return false;
             }
             if (!reply || !screen_click_rejected_before_input(*reply, *point)) {
@@ -430,6 +544,7 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
                 report[std::string(detail) + "_post_hold_reason"] = after.hold_reason;
                 report[std::string(detail) + "_post_backend"] = after.capture_backend;
                 report[std::string(detail) + "_post_seq"] = static_cast<int64_t>(after.last_seq);
+                report[std::string(detail) + "_display_capture"] = capture_diagnostics(after);
                 return false;
             }
             report[std::string(detail) + "_last_retryable_refusal"] = result;
@@ -639,19 +754,47 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     fs::path out_dir = ecu::win::executable_dir() / L"e2e-out";
     bool screen = false, latency = false, low_latency_window = false;
+    int required_latency_ms = 0;
+    bool invalid_backend_option = false;
+    std::string required_capture_backend;
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         for (int i = 1; i < argc; ++i) {
-            if (wcscmp(argv[i], L"--out") == 0 && i + 1 < argc) out_dir = argv[++i];
-            else if (wcscmp(argv[i], L"--screen") == 0) screen = true;
-            else if (wcscmp(argv[i], L"--latency") == 0) latency = true;
-            else if (wcscmp(argv[i], L"--low-latency-window") == 0) low_latency_window = true;
+            const std::wstring_view arg = argv[i];
+            if (arg == L"--out" && i + 1 < argc) out_dir = argv[++i];
+            else if (arg == L"--screen") screen = true;
+            else if (arg == L"--latency") latency = true;
+            else if (arg == L"--low-latency-window") low_latency_window = true;
+            else if (arg == L"--require-under-10-ms" || arg == L"--require-under-20-ms" ||
+                     arg == L"--require-under-50-ms") {
+                const int limit = arg == L"--require-under-10-ms" ? kLatencyTarget10Ms :
+                                  arg == L"--require-under-20-ms" ? kLatencyTarget20Ms : kLatencyTargetMs;
+                required_latency_ms = required_latency_ms == 0 ? limit : std::min(required_latency_ms, limit);
+            } else if (arg == L"--require-capture-backend") {
+                if (i + 1 == argc || !required_capture_backend.empty()) {
+                    invalid_backend_option = true;
+                    break;
+                }
+                const std::wstring_view backend = argv[++i];
+                if (backend != L"WGC" && backend != L"PrintWindow" && backend != L"PrintWindow-Legacy") {
+                    invalid_backend_option = true;
+                    break;
+                }
+                required_capture_backend = ecu::win::utf8(backend);
+            } else if (arg.starts_with(L"--require-capture-backend=")) {
+                invalid_backend_option = true;
+                break;
+            }
         }
         LocalFree(argv);
     }
+    if (invalid_backend_option || (!latency && (required_latency_ms != 0 || !required_capture_backend.empty()))) return 2;
     std::error_code ec;
     fs::create_directories(out_dir, ec);
-    if (latency) return ec || screen ? 2 : latency_benchmark(out_dir, low_latency_window);
+    if (latency) {
+        return ec || screen ? 2 : latency_benchmark(out_dir, low_latency_window, required_latency_ms,
+                                                     required_capture_backend);
+    }
     if (screen) return ec ? 2 : screen_benchmark(out_dir, low_latency_window);
 
     const fs::path fixture_exe = ecu::win::executable_dir() / L"wpin_fixture.exe";

@@ -55,5 +55,12 @@ void invalidate_window(HWND hwnd);
 uint64_t current_mutation_epoch(HWND hwnd);
 std::string debug_stats_json();
 
+/// Optionally bind a diagnostics target before scanning. A scan also binds its own
+/// target. Passing nullptr clears the binding; no HWND/PID is included in diagnostics.
+void set_diagnostic_target(HWND hwnd);
+
+/// Bounded WinEvent history and cumulative counters (metadata/categories only).
+std::string debug_event_stats_json();
+
 }  // namespace wpin::client::uia_guard
 #endif

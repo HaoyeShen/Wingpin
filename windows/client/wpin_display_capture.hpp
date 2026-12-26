@@ -2,6 +2,7 @@
 
 #include "wpin_capture.hpp"
 
+#include <cstdint>
 #include <vector>
 
 #ifdef _WIN32
@@ -19,7 +20,11 @@ public:
     void set_jpeg_quality(float quality);
     void set_decorative_pointer_overlay(HWND hwnd);
     void set_decorative_overlays(const std::vector<HWND>& hwnds);
-    bool capture_frame(CapturedFrame& out, bool encode_jpeg = true, bool keep_bgra = false);
+    bool capture_frame(CapturedFrame& out, bool encode_jpeg = true, bool keep_bgra = false,
+                       bool record_stage_for_test = false);
+    const char* capture_stage_for_test() const;
+    // The one-based window position during a mask scan, or zero outside a window scan.
+    uint32_t capture_window_index_for_test() const;
     void release_capture_resources();
     bool target_bounds(RECT& out) const;
     bool authorized_desktop_is_active() const;

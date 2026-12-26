@@ -204,7 +204,14 @@
                     !target_is_available() || steady_s() - frame->captured_s > 0.8) return;
                 quality = cfg.jpeg_quality;
             }
-            frame->jpeg = encode_bgra_jpeg(frame->bgra.data(), frame->width, frame->height, quality);
+            auto& timing = frame->timing;
+            const bool measure = timing.source_started_s != 0.0;
+            if (measure) timing.jpeg_started_s = steady_s();
+            frame->jpeg = encode_realtime_jpeg(frame->bgra.data(), frame->width, frame->height, quality, timing);
+            if (measure) {
+                timing.jpeg_ready_s = steady_s();
+                timing.jpeg_ms = (timing.jpeg_ready_s - timing.jpeg_started_s) * 1000;
+            }
             if (frame->jpeg.empty()) return;
             {
                 std::lock_guard lock(mu);

@@ -5,8 +5,15 @@ int main() { return 0; }
 #include <shellapi.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -28,32 +35,111 @@ std::wstring g_cmd_file;
 std::string g_last_cmd;
 double g_last_click_s = 0.0;
 
+void write_snapshot(const std::wstring& path, const std::string& snapshot) {
+    if (FILE* f = _wfopen(path.c_str(), L"wb")) {
+        fwrite(snapshot.data(), 1, snapshot.size(), f);
+        fclose(f);
+    }
+}
+
+class StateWriter {
+public:
+    explicit StateWriter(std::wstring path)
+        : path_(std::move(path)), worker_([this] { run(); }) {}
+
+    ~StateWriter() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        wake_.notify_one();
+        worker_.join();
+    }
+
+    void submit(std::string snapshot) {
+        {
+            std::lock_guard lock(mutex_);
+            pending_.push_back(std::move(snapshot));
+        }
+        wake_.notify_one();
+    }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+            if (pending_.empty()) return;
+            std::string snapshot = std::move(pending_.front());
+            pending_.pop_front();
+            lock.unlock();
+            write_snapshot(path_, snapshot);
+            lock.lock();
+        }
+    }
+
+    const std::wstring path_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<std::string> pending_;
+    bool stopping_ = false;
+    std::thread worker_;
+};
+
+std::optional<StateWriter> g_state_writer;
+
 double now_s() {
     using clock = std::chrono::steady_clock;
     return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+}
+
+struct PrintCall {
+    double started_s;
+    double finished_s;
+    UINT message;
+    unsigned flags;
+    unsigned depth;
+    int stage;
+};
+
+std::vector<PrintCall> g_print_calls;
+unsigned g_print_depth = 0;
+unsigned g_print_dropped = 0;
+
+void write_print_trace() {
+    if (g_print_calls.capacity() == 0) return;
+    const auto path = g_state_file + L".print.csv";
+    if (FILE* file = _wfopen(path.c_str(), L"wb")) {
+        fputs("started_s,finished_s,message,flags,depth,stage,dropped\n", file);
+        for (const auto& call : g_print_calls) {
+            fprintf(file, "%.9f,%.9f,%u,%u,%u,%d,%u\n", call.started_s, call.finished_s,
+                    call.message, call.flags, call.depth, call.stage, g_print_dropped);
+        }
+        fclose(file);
+    }
 }
 
 void write_state(HWND hwnd) {
     if (g_state_file.empty()) return;
     RECT wr{};
     GetWindowRect(hwnd, &wr);
+    const wchar_t* state_write_mode = g_state_writer ? L"async" : L"sync";
     wchar_t buf[512]{};
     swprintf(buf, std::size(buf),
              L"{\"pid\":%lu,\"hwnd\":%llu,\"stage\":%d,\"done\":%s,\"secret\":%s,\"last_click_s\":%.6f,"
-             L"\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld}\n",
+             L"\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld,\"state_write_mode\":\"%s\"}\n",
              GetCurrentProcessId(), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd)),
              g_stage, (g_stage == 3 ? L"true" : L"false"), (g_show_secret ? L"true" : L"false"),
-             g_last_click_s, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
-    FILE* f = _wfopen(g_state_file.c_str(), L"wb");
-    if (f) {
-        const int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
-        if (n > 1) {
-            std::string u(static_cast<size_t>(n - 1), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, buf, -1, u.data(), n - 1, nullptr, nullptr);
-            fwrite(u.data(), 1, u.size(), f);
-        }
-        fclose(f);
+             g_last_click_s, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, state_write_mode);
+    const int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return;
+    std::string snapshot(static_cast<size_t>(n), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, buf, -1, snapshot.data(), n, nullptr, nullptr) != n) {
+        return;
     }
+    snapshot.pop_back();
+    if (g_state_writer) g_state_writer->submit(std::move(snapshot));
+    else write_snapshot(g_state_file, snapshot);
 }
 
 void update_label() {
@@ -84,6 +170,12 @@ void apply_cmd(HWND hwnd, const std::string& cmd) {
     } else if (verb == "secret_off") {
         g_show_secret = false;
         if (g_secret) ShowWindow(g_secret, SW_HIDE);
+    } else if (verb == "note_password_on" || verb == "note_password_off") {
+        // The fixture's UI thread owns the Edit for this security test transition.
+        if (const HWND note = GetDlgItem(hwnd, kEditNote)) {
+            const WPARAM password_char = verb == "note_password_on" ? L'*' : 0;
+            SendMessageW(note, EM_SETPASSWORDCHAR, password_char, 0);
+        }
     } else if (verb == "move") {
         RECT r{};
         GetWindowRect(hwnd, &r);
@@ -98,6 +190,22 @@ void apply_cmd(HWND hwnd, const std::string& cmd) {
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_PRINT:
+        case WM_PRINTCLIENT: {
+            if (g_print_calls.capacity() == 0) return DefWindowProcW(hwnd, msg, wp, lp);
+            const auto depth = g_print_depth++;
+            const int stage = g_stage;
+            const auto started_s = now_s();
+            const auto result = DefWindowProcW(hwnd, msg, wp, lp);
+            const auto finished_s = now_s();
+            --g_print_depth;
+            if (g_print_calls.size() < g_print_calls.capacity()) {
+                g_print_calls.push_back({started_s, finished_s, msg, static_cast<unsigned>(lp), depth, stage});
+            } else {
+                ++g_print_dropped;
+            }
+            return result;
+        }
         case WM_CREATE: {
             g_status = CreateWindowW(L"STATIC", L"READY 0/3", WS_CHILD | WS_VISIBLE | SS_CENTER,
                                      26, 18, 420, 32, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -208,6 +316,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int) {
     if (argv) LocalFree(argv);
     (void)cmdline;
 
+    wchar_t print_trace[2]{};
+    if (!g_state_file.empty() &&
+        GetEnvironmentVariableW(L"WPIN_BENCH_FIXTURE_PRINT_TRACE", print_trace,
+                                static_cast<DWORD>(std::size(print_trace))) == 1 &&
+        print_trace[0] == L'1') {
+        g_print_calls.reserve(2048);
+    }
+
+    wchar_t async_state[2]{};
+    if (!g_state_file.empty() &&
+        GetEnvironmentVariableW(L"WPIN_BENCH_FIXTURE_ASYNC_STATE", async_state,
+                                static_cast<DWORD>(std::size(async_state))) == 1 &&
+        async_state[0] == L'1') {
+        g_state_writer.emplace(g_state_file);
+    }
+
     WNDCLASSW wc{};
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = inst;
@@ -227,6 +351,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    g_state_writer.reset();
+    write_print_trace();
     return 0;
 }
 #endif

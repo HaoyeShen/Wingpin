@@ -6,6 +6,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(ECU_RTC_ROOT "" CACHE PATH "Windows x64 libdatachannel 静态依赖安装目录")
 set(ECU_ONNXRUNTIME_ROOT "" CACHE PATH "可选的 Windows ONNX Runtime 1.23.2 SDK 根目录")
+set(WPIN_SOFTWARE_H264_ROOT "" CACHE PATH "可选的 Windows x64 x264 静态库安装目录")
+set(WPIN_SOFTWARE_JPEG_ROOT "" CACHE PATH "可选的 Windows x64 TurboJPEG 静态库安装目录")
 option(ECU_WARNINGS_AS_ERRORS "将编译警告视为错误" ON)
 
 add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
@@ -90,6 +92,26 @@ target_include_directories(wpin_client PUBLIC client)
 target_link_libraries(wpin_client PUBLIC ecu_core wpingfx
     uiautomationcore mfplat mfreadwrite mfuuid dwmapi shcore shell32 wtsapi32)
 
+if(WPIN_SOFTWARE_H264_ROOT OR WPIN_SOFTWARE_JPEG_ROOT)
+    if(NOT ECU_RTC_ROOT OR NOT WPIN_SOFTWARE_H264_ROOT OR NOT WPIN_SOFTWARE_JPEG_ROOT)
+        message(FATAL_ERROR "低延迟软件编码需要 WebRTC、x264 和 TurboJPEG")
+    endif()
+    foreach(file
+        "${WPIN_SOFTWARE_H264_ROOT}/include/x264.h"
+        "${WPIN_SOFTWARE_H264_ROOT}/lib/libx264.a"
+        "${WPIN_SOFTWARE_JPEG_ROOT}/include/turbojpeg.h"
+        "${WPIN_SOFTWARE_JPEG_ROOT}/lib/libturbojpeg.a")
+        if(NOT EXISTS "${file}")
+            message(FATAL_ERROR "未找到低延迟编码依赖 ${file}")
+        endif()
+    endforeach()
+    target_include_directories(wpin_client SYSTEM PRIVATE
+        "${WPIN_SOFTWARE_H264_ROOT}/include" "${WPIN_SOFTWARE_JPEG_ROOT}/include")
+    target_compile_definitions(wpin_client PRIVATE WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS=1)
+    target_link_libraries(wpin_client PRIVATE
+        "${WPIN_SOFTWARE_H264_ROOT}/lib/libx264.a" "${WPIN_SOFTWARE_JPEG_ROOT}/lib/libturbojpeg.a")
+endif()
+
 if(ECU_RTC_ROOT)
     find_package(Threads REQUIRED)
     find_package(MbedTLS 3 CONFIG REQUIRED PATHS "${ECU_RTC_ROOT}/lib/cmake/MbedTLS"
@@ -127,6 +149,23 @@ if(MINGW)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(wpin_capture_microbench tests/wpin_capture_microbench.cpp)
+    target_link_libraries(wpin_capture_microbench PRIVATE wpin_client)
+
+    # Adapter-specific hardware encoder enumeration; run manually on native Windows.
+    add_executable(wpin_h264_adapter_probe tests/wpin_h264_adapter_probe.cpp)
+    target_link_libraries(wpin_h264_adapter_probe PRIVATE dxgi mfplat mfuuid ole32 uuid)
+    if(MINGW)
+        target_link_options(wpin_h264_adapter_probe PRIVATE -municode)
+    endif()
+
+    # Run this desktop probe only in an isolated interactive test session.
+    add_executable(security_guard_test tests/security_guard_test.cpp)
+    target_link_libraries(security_guard_test PRIVATE wpin_client)
+    if(MINGW)
+        target_link_options(security_guard_test PRIVATE -municode)
+    endif()
+
     function(ecu_test name source)
         ecu_program(${name} "${source}")
         # 原测试通过 assert 调用被测函数，Release 也必须执行所有断言。

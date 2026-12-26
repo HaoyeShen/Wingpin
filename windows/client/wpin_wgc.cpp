@@ -11,6 +11,7 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -35,6 +36,7 @@ using Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
 
 using Clock = std::chrono::steady_clock;
 constexpr auto kFrameWait = std::chrono::milliseconds(20);
+constexpr auto kExperimentEventSlice = std::chrono::milliseconds(4);
 constexpr auto kRetryDelay = std::chrono::seconds(1);
 constexpr int64_t kMaxFrameAge = 1'000'000; // 100 ms in WinRT ticks
 constexpr int kPoolSize = 2;
@@ -168,23 +170,74 @@ bool env_flag_enabled(const wchar_t* name) {
     return n > 0 && n < std::size(buf) && (buf[0] == L'1' || buf[0] == L'y' || buf[0] == L'Y' || buf[0] == L't' || buf[0] == L'T');
 }
 
+struct WaitExperiment {
+    enum class Mode { disabled, poll, event };
+    Mode mode = Mode::disabled;
+    std::chrono::milliseconds budget = kFrameWait;
+};
+
+bool read_wait_experiment(bool legacy_opt, bool diag, WaitExperiment& config) {
+    config = {};
+    wchar_t backend[32]{};
+    const DWORD backend_len = GetEnvironmentVariableW(L"WPIN_CAPTURE_BACKEND", backend,
+                                                       static_cast<DWORD>(std::size(backend)));
+    if (!backend_len || backend_len >= std::size(backend) || _wcsicmp(backend, L"wgc") != 0) return true;
+
+    wchar_t mode[16]{}, budget[16]{};
+    const DWORD mode_len = GetEnvironmentVariableW(L"WPIN_WGC_WAIT_MODE", mode, static_cast<DWORD>(std::size(mode)));
+    const DWORD budget_len = GetEnvironmentVariableW(L"WPIN_WGC_WAIT_MS", budget, static_cast<DWORD>(std::size(budget)));
+    if (!mode_len && !budget_len) return true;
+    if (legacy_opt) {
+        if (diag) std::fprintf(stderr, "wgc diag: wait experiment conflicts with WPIN_WGC_OPT\n");
+        return false;
+    }
+
+    if (!mode_len || (mode_len < std::size(mode) && _wcsicmp(mode, L"poll") == 0)) {
+        config.mode = WaitExperiment::Mode::poll;
+    } else if (mode_len < std::size(mode) && _wcsicmp(mode, L"event") == 0) {
+        config.mode = WaitExperiment::Mode::event;
+    } else {
+        if (diag) std::fprintf(stderr, "wgc diag: WPIN_WGC_WAIT_MODE must be event or poll\n");
+        return false;
+    }
+
+    if (budget_len) {
+        if (budget_len < std::size(budget) && std::wcscmp(budget, L"8") == 0) {
+            config.budget = std::chrono::milliseconds(8);
+        } else if (budget_len < std::size(budget) && std::wcscmp(budget, L"12") == 0) {
+            config.budget = std::chrono::milliseconds(12);
+        } else if (budget_len >= std::size(budget) || std::wcscmp(budget, L"20") != 0) {
+            if (diag) std::fprintf(stderr, "wgc diag: WPIN_WGC_WAIT_MS must be 8, 12, or 20\n");
+            return false;
+        }
+    }
+    if (diag) {
+        const bool event = config.mode == WaitExperiment::Mode::event;
+        std::fprintf(stderr, "wgc diag: wait experiment mode=%s budget_ms=%lld pool=%d event_slice_ms=%lld\n",
+                     event ? "event" : "poll", static_cast<long long>(config.budget.count()), kPoolSize,
+                     event ? static_cast<long long>(kExperimentEventSlice.count()) : 0LL);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
 using FrameArrivedHandlerInterface =
     ABI::Windows::Foundation::ITypedEventHandler<
         ABI::Windows::Graphics::Capture::Direct3D11CaptureFramePool*, IInspectable*>;
 
-class FrameArrivedEvent final : public FrameArrivedHandlerInterface {
+class FrameArrivedEvent final : public FrameArrivedHandlerInterface, public IAgileObject {
 public:
-    static FrameArrivedEvent* create(HANDLE ev) {
-        if (!ev) return nullptr;
+    static HRESULT create(HANDLE ev, bool count_callbacks, FrameArrivedEvent** handler) {
         HANDLE dup = nullptr;
         if (!DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
-            return nullptr;
-        auto* self = new (std::nothrow) FrameArrivedEvent(dup);
+            return HRESULT_FROM_WIN32(GetLastError());
+        auto* self = new (std::nothrow) FrameArrivedEvent(dup, count_callbacks);
         if (!self) {
             CloseHandle(dup);
-            return nullptr;
+            return E_OUTOFMEMORY;
         }
-        return self;
+        *handler = self;
+        return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -194,7 +247,12 @@ public:
             AddRef();
             return S_OK;
         }
-        // Provide FreeThreadedMarshaler so CreateFreeThreaded accepts cross-thread callbacks safely.
+        if (riid == __uuidof(IAgileObject)) {
+            // A callback only updates its atomic counter and signals its own event handle.
+            *ppv = static_cast<IAgileObject*>(this);
+            AddRef();
+            return S_OK;
+        }
         if (riid == IID_IMarshal) {
             std::call_once(ftm_once_, [this] {
                 CoCreateFreeThreadedMarshaler(static_cast<FrameArrivedHandlerInterface*>(this),
@@ -217,18 +275,23 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Invoke(IDirect3D11CaptureFramePool*, IInspectable*) override {
+        if (count_callbacks_) callbacks_.fetch_add(1, std::memory_order_relaxed);
         if (event_) SetEvent(event_);
         return S_OK;
     }
 
+    uint64_t callback_count() const { return callbacks_.load(std::memory_order_relaxed); }
+
 private:
-    explicit FrameArrivedEvent(HANDLE dup) : event_(dup) {}
+    FrameArrivedEvent(HANDLE dup, bool count_callbacks) : event_(dup), count_callbacks_(count_callbacks) {}
     ~FrameArrivedEvent() {
         if (event_) CloseHandle(event_);
     }
 
     std::atomic_long refs_{1};
-    HANDLE event_ = nullptr;
+    const HANDLE event_;
+    const bool count_callbacks_;
+    std::atomic<uint64_t> callbacks_{0};
     std::once_flag ftm_once_;
     ComPtr<IUnknown> ftm_;
 };
@@ -242,7 +305,7 @@ struct WgcWindowCapture::Impl {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> staging;
-    ComPtr<FrameArrivedHandlerInterface> arrived_handler;
+    ComPtr<FrameArrivedEvent> arrived_handler;
     EventRegistrationToken arrived_token{};
     bool arrived_registered = false;
     HANDLE frame_event = nullptr;
@@ -250,8 +313,16 @@ struct WgcWindowCapture::Impl {
     DWORD pid = 0;
     SizeInt32 size{};
     bool opt_mode = false;
+    bool diag = false;
+    WaitExperiment wait_experiment;
     bool captures_outer = false;
+    bool logged_content_layout = false;
     Clock::time_point retry_at{};
+
+    bool log_frame_rejection() const {
+        static std::atomic<unsigned> rejections{0};
+        return diag && rejections.fetch_add(1, std::memory_order_relaxed) < 8;
+    }
 
     void release() {
         // Stop capture and unregister callback BEFORE releasing the event handle.
@@ -259,8 +330,14 @@ struct WgcWindowCapture::Impl {
             pool->remove_FrameArrived(arrived_token);
             arrived_registered = false;
         }
+        logged_content_layout = false;
         close_winrt(session);
         close_winrt(pool);
+        if (diag && arrived_handler) {
+            std::fprintf(stderr, "wgc diag: FrameArrived callbacks_observed=%llu\n",
+                         static_cast<unsigned long long>(arrived_handler->callback_count()));
+            std::fflush(stderr);
+        }
         arrived_handler.Reset();
         if (frame_event) {
             CloseHandle(frame_event);
@@ -279,7 +356,9 @@ struct WgcWindowCapture::Impl {
     bool open(HWND hwnd, DWORD owner, SizeInt32 outer_size, SizeInt32 visible_size) {
         if (!graphics_capture_supported()) return false;
         opt_mode = env_flag_enabled(L"WPIN_WGC_OPT");
-        const bool diag = env_flag_enabled(L"WPIN_WGC_DIAG");
+        diag = env_flag_enabled(L"WPIN_WGC_DIAG");
+        if (!read_wait_experiment(opt_mode, diag, wait_experiment)) return false;
+        const bool event_experiment = wait_experiment.mode == WaitExperiment::Mode::event;
         ComPtr<IGraphicsCaptureItemInterop> item_factory;
         ComPtr<IDirect3D11CaptureFramePoolStatics2> pool_factory;
         if (!activation_factory(RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem, item_factory) ||
@@ -340,18 +419,26 @@ struct WgcWindowCapture::Impl {
             if (diag) std::fprintf(stderr, "wgc diag: CreateFreeThreaded failed\n");
             return false;
         }
-        if (opt_mode) {
+        if (opt_mode || event_experiment) {
             frame_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (frame_event) {
-                arrived_handler.Attach(FrameArrivedEvent::create(frame_event));
-                if (arrived_handler && SUCCEEDED(pool->add_FrameArrived(arrived_handler.Get(), &arrived_token))) {
-                    arrived_registered = true;
-                } else {
+            if (!frame_event) {
+                if (diag) std::fprintf(stderr, "wgc diag: FrameArrived stage=CreateEvent error=%lu\n",
+                                       static_cast<unsigned long>(GetLastError()));
+            } else {
+                const auto handler_hr = FrameArrivedEvent::create(frame_event, diag, arrived_handler.GetAddressOf());
+                const auto hr = SUCCEEDED(handler_hr) ? pool->add_FrameArrived(arrived_handler.Get(), &arrived_token)
+                                                      : handler_hr;
+                arrived_registered = SUCCEEDED(hr);
+                if (!arrived_registered) {
+                    if (diag) std::fprintf(stderr, "wgc diag: FrameArrived stage=%s hr=0x%08lx\n",
+                                           FAILED(handler_hr) ? "handler_create" : "add_FrameArrived",
+                                           static_cast<unsigned long>(hr));
                     arrived_handler.Reset();
                     CloseHandle(frame_event);
                     frame_event = nullptr;
                 }
             }
+            if (event_experiment && !arrived_registered) return false;
         }
         if (FAILED(pool->CreateCaptureSession(item.Get(), session.GetAddressOf())) || !session) {
             if (diag) std::fprintf(stderr, "wgc diag: CreateCaptureSession failed\n");
@@ -359,17 +446,6 @@ struct WgcWindowCapture::Impl {
         }
         ComPtr<IGraphicsCaptureSession2> cursor;
         if (SUCCEEDED(session.As(&cursor))) cursor->put_IsCursorCaptureEnabled(false);
-        ComPtr<IGraphicsCaptureSession3> border3;
-        const bool has_session3 = SUCCEEDED(session.As(&border3)) && border3 != nullptr;
-        if (diag) {
-            ComPtr<IDXGIAdapter> adapter;
-            DXGI_ADAPTER_DESC ad{};
-            if (SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && adapter) adapter->GetDesc(&ad);
-            std::fprintf(stderr, "wgc diag: open ok driver=%s opt=%d outer=%d arrived_ev=%d session3=%d adapter=%ls size=%dx%d\n",
-                         used_driver, opt_mode ? 1 : 0, captures_outer ? 1 : 0, arrived_registered ? 1 : 0,
-                         has_session3 ? 1 : 0, ad.Description, expected.Width, expected.Height);
-            std::fflush(stderr);
-        }
         // Keep the system capture border and the default single-window scope.
         if (FAILED(session->StartCapture())) {
             if (diag) std::fprintf(stderr, "wgc diag: StartCapture failed\n");
@@ -383,7 +459,28 @@ struct WgcWindowCapture::Impl {
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf()))) return false;
+        const auto staging_hr = device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf());
+        if (FAILED(staging_hr)) {
+            if (diag) std::fprintf(stderr, "wgc diag: CreateTexture2D failed hr=0x%08lx\n",
+                                   static_cast<unsigned long>(staging_hr));
+            return false;
+        }
+
+        if (diag) {
+            ComPtr<IGraphicsCaptureSession3> border3;
+            const bool has_session3 = SUCCEEDED(session.As(&border3)) && border3 != nullptr;
+            ComPtr<IDXGIAdapter> adapter;
+            ComPtr<IDXGIAdapter1> details;
+            DXGI_ADAPTER_DESC1 ad{};
+            const bool have_adapter = SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && adapter &&
+                                      SUCCEEDED(adapter.As(&details)) && details && SUCCEEDED(details->GetDesc1(&ad));
+            const int software = have_adapter ? ((ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? 1 : 0) : -1;
+            std::fprintf(stderr, "wgc diag: open ok driver=%s opt=%d outer=%d arrived_ev=%d session3=%d adapter=%ls size=%dx%d vendor=0x%04x device=0x%04x software=%d\n",
+                         used_driver, opt_mode ? 1 : 0, captures_outer ? 1 : 0, arrived_registered ? 1 : 0,
+                         has_session3 ? 1 : 0, ad.Description, expected.Width, expected.Height,
+                         ad.VendorId, ad.DeviceId, software);
+            std::fflush(stderr);
+        }
 
         target = hwnd;
         pid = owner;
@@ -391,24 +488,37 @@ struct WgcWindowCapture::Impl {
         return true;
     }
 
-    bool copy(IDirect3D11CaptureFrame* frame, const RECT& outer, const RECT& visible,
+    bool copy(IDirect3D11CaptureFrame* frame, const RECT& outer, const RECT& content_bounds,
               std::vector<uint8_t>& pixels) {
         ComPtr<IDirect3DSurface> surface;
         ComPtr<IDirect3DDxgiInterfaceAccess> access;
         ComPtr<ID3D11Texture2D> texture;
         if (FAILED(frame->get_Surface(surface.GetAddressOf())) || !surface || FAILED(surface.As(&access)) ||
-            FAILED(access->GetInterface(IID_PPV_ARGS(texture.GetAddressOf()))) || !texture) return false;
+            FAILED(access->GetInterface(IID_PPV_ARGS(texture.GetAddressOf()))) || !texture) {
+            if (log_frame_rejection()) std::fprintf(stderr, "wgc diag: frame rejected at surface access\n");
+            return false;
+        }
 
         D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
-        const auto width = static_cast<UINT>(size.Width);
-        const auto height = static_cast<UINT>(size.Height);
-        if (desc.Width != width || desc.Height != height || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
-            desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) return false;
+        const auto pool_width = static_cast<UINT>(size.Width);
+        const auto pool_height = static_cast<UINT>(size.Height);
+        const auto width = static_cast<UINT>(content_bounds.right - content_bounds.left);
+        const auto height = static_cast<UINT>(content_bounds.bottom - content_bounds.top);
+        if (desc.Width != pool_width || desc.Height != pool_height || width > pool_width || height > pool_height ||
+            desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+            desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) {
+            if (log_frame_rejection()) {
+                std::fprintf(stderr, "wgc diag: texture layout mismatch actual=%ux%u expected=%ux%u content=%ux%u format=%u\n",
+                             desc.Width, desc.Height, pool_width, pool_height, width, height,
+                             static_cast<unsigned>(desc.Format));
+            }
+            return false;
+        }
         const size_t pitch = static_cast<size_t>(outer.right - outer.left) * 4;
         const size_t output_bytes = pitch * static_cast<size_t>(outer.bottom - outer.top);
-        const size_t start_row = captures_outer ? 0 : static_cast<size_t>(visible.top - outer.top);
-        const size_t start_column = captures_outer ? 0 : static_cast<size_t>(visible.left - outer.left) * 4;
+        const size_t start_row = static_cast<size_t>(content_bounds.top - outer.top);
+        const size_t start_column = static_cast<size_t>(content_bounds.left - outer.left) * 4;
         const size_t row_bytes = static_cast<size_t>(width) * 4;
         try {
             pixels.resize(output_bytes);
@@ -422,9 +532,21 @@ struct WgcWindowCapture::Impl {
             }
         }
 
-        context->CopyResource(staging.Get(), texture.Get());
+        if (width == pool_width && height == pool_height) {
+            context->CopyResource(staging.Get(), texture.Get());
+        } else {
+            // Content starts at the surface origin. Pixels outside ContentSize are undefined.
+            const D3D11_BOX content_box{0, 0, 0, width, height, 1};
+            context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture.Get(), 0, &content_box);
+        }
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+        const auto map_hr = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(map_hr)) {
+            if (log_frame_rejection())
+                std::fprintf(stderr, "wgc diag: staging readback failed hr=0x%08lx\n",
+                             static_cast<unsigned long>(map_hr));
+            return false;
+        }
         const bool valid = mapped.pData && mapped.RowPitch >= row_bytes;
         if (valid) {
             const auto* base = static_cast<const uint8_t*>(mapped.pData);
@@ -501,7 +623,10 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
     // The frame pool can hold earlier window contents. Drop anything rendered
     // before this read, which the caller starts after a fresh mask inspection.
     // A static or stalled compositor can leave the pool empty.
-    const auto deadline = Clock::now() + (impl_->arrived_registered ? std::chrono::milliseconds(40) : kFrameWait);
+    const auto experiment_mode = impl_->wait_experiment.mode;
+    const auto wait_budget = experiment_mode != WaitExperiment::Mode::disabled ? impl_->wait_experiment.budget
+        : (impl_->arrived_registered ? std::chrono::milliseconds(40) : kFrameWait);
+    const auto deadline = Clock::now() + wait_budget;
     int dropped_stale = 0;
     int empty_waits = 0;
     do {
@@ -509,7 +634,11 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
         TimeSpan newest_stamp{};
         while (true) {
             ComPtr<IDirect3D11CaptureFrame> frame;
-            if (FAILED(impl_->pool->TryGetNextFrame(frame.GetAddressOf()))) {
+            const auto fetch = impl_->pool->TryGetNextFrame(frame.GetAddressOf());
+            if (FAILED(fetch)) {
+                if (impl_->log_frame_rejection())
+                    std::fprintf(stderr, "wgc diag: TryGetNextFrame failed hr=0x%08lx\n",
+                                 static_cast<unsigned long>(fetch));
                 close_winrt(newest_frame);
                 impl_->release();
                 return false;
@@ -532,9 +661,11 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
             if (impl_->arrived_registered && impl_->frame_event) {
                 const auto now_t = Clock::now();
                 if (now_t >= deadline) break;
-                const auto rem_ms = static_cast<DWORD>(std::max<int64_t>(
-                    1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now_t).count()));
-                WaitForSingleObject(impl_->frame_event, rem_ms);
+                auto wait = std::max(std::chrono::milliseconds(1),
+                                     std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now_t));
+                // Recheck the pool during the event experiment even if notification is late.
+                if (experiment_mode == WaitExperiment::Mode::event) wait = std::min(wait, kExperimentEventSlice);
+                WaitForSingleObject(impl_->frame_event, static_cast<DWORD>(wait.count()));
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -542,12 +673,23 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
         }
 
         SizeInt32 content{};
-        if (FAILED(newest_frame->get_ContentSize(&content)) || content.Width != size.Width || content.Height != size.Height) {
+        const auto content_hr = newest_frame->get_ContentSize(&content);
+        const bool matches_outer = SUCCEEDED(content_hr) && content.Width == outer_size.Width &&
+                                   content.Height == outer_size.Height;
+        const bool matches_visible = SUCCEEDED(content_hr) && content.Width == visible_size.Width &&
+                                     content.Height == visible_size.Height;
+        if (!matches_outer && !matches_visible) {
+            if (impl_->log_frame_rejection()) {
+                std::fprintf(stderr, "wgc diag: unverified content size actual=%dx%d outer=%dx%d visible=%dx%d\n",
+                             content.Width, content.Height, outer_size.Width, outer_size.Height,
+                             visible_size.Width, visible_size.Height);
+            }
             close_winrt(newest_frame);
             impl_->release();
             return false;
         }
-        const bool copied = impl_->copy(newest_frame.Get(), window_rect, visible, bgra);
+        const RECT& content_bounds = matches_outer ? window_rect : visible;
+        const bool copied = impl_->copy(newest_frame.Get(), window_rect, content_bounds, bgra);
         close_winrt(newest_frame);
         RECT current_visible{};
         const auto reference = Clock::now();
@@ -555,9 +697,17 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
         if (!copied || completed < newest_stamp.Duration || completed - newest_stamp.Duration > kMaxFrameAge ||
             !physical_window_geometry(target, pid, window_rect, current_visible) ||
             !EqualRect(&visible, &current_visible)) {
+            if (copied && impl_->log_frame_rejection())
+                std::fprintf(stderr, "wgc diag: frame changed geometry or exceeded age after readback\n");
             bgra.clear();
             impl_->release();
             return false;
+        }
+        if (impl_->diag && !impl_->logged_content_layout) {
+            std::fprintf(stderr, "wgc diag: validated content=%dx%d pool=%dx%d offset=%ld,%ld\n",
+                         content.Width, content.Height, size.Width, size.Height,
+                         content_bounds.left - window_rect.left, content_bounds.top - window_rect.top);
+            impl_->logged_content_layout = true;
         }
         captured_s = std::chrono::duration<double>(reference.time_since_epoch()).count() -
                      static_cast<double>(completed - newest_stamp.Duration) / 10'000'000.0;

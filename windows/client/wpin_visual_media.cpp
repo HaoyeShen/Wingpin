@@ -2,14 +2,13 @@
 
 #ifdef _WIN32
 
+#include "ecu_win.hpp"
 #include "wpin_h264.hpp"
 #include "wpin_rtc.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -22,8 +21,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr auto kStartupTimeout = std::chrono::seconds(2);
-constexpr auto kPollInterval = std::chrono::milliseconds(3);
+constexpr DWORD kPollIntervalMs = 3;
 constexpr auto kMetadataAge = std::chrono::seconds(1);
+// Match the freshness limit for publishing a decoded frame in service_visual.
+constexpr double kMaxFrameAgeSeconds = 0.8;
 constexpr size_t kInFlightLimit = 8;
 constexpr int kMarkerHeight = 16;
 constexpr int kMarkerBits = 64;
@@ -57,6 +58,14 @@ bool acceptable_frame(const CapturedFrame& frame) {
     return std::all_of(frame.password_masks.begin(), frame.password_masks.end(), [](const MaskRect& mask) {
         return mask.w > 0 && mask.h > 0;
     });
+}
+
+double monotonic_seconds() {
+    return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+
+bool frame_expired(const CapturedFrame& frame) {
+    return monotonic_seconds() - frame.captured_s > kMaxFrameAgeSeconds;
 }
 
 uint32_t rtp_stamp(int64_t timestamp_us) {
@@ -93,29 +102,39 @@ void black_masks(CapturedFrame& frame) {
     }
 }
 
-std::vector<uint8_t> make_canvas(const CapturedFrame& frame, Canvas canvas, uint64_t marker) {
+void write_canvas(const CapturedFrame& frame, Canvas canvas, uint64_t marker, std::vector<uint8_t>& pixels) {
     const size_t pitch = static_cast<size_t>(canvas.width) * kColorBytes;
     const size_t content_pitch = static_cast<size_t>(frame.width) * kColorBytes;
-    std::vector<uint8_t> pixels(pitch * canvas.height, 0);
-    for (int y = 0; y < frame.height; ++y) {
-        std::memcpy(pixels.data() + y * pitch, frame.bgra.data() + y * content_pitch, content_pitch);
+    pixels.resize(pitch * canvas.height);
+    if (content_pitch == pitch) {
+        std::memcpy(pixels.data(), frame.bgra.data(), content_pitch * frame.height);
+    } else {
+        for (int y = 0; y < frame.height; ++y) {
+            auto* row = pixels.data() + y * pitch;
+            std::memcpy(row, frame.bgra.data() + y * content_pitch, content_pitch);
+            std::memset(row + content_pitch, 0, pitch - content_pitch);
+        }
     }
+    if (frame.height < canvas.marker_y)
+        std::memset(pixels.data() + frame.height * pitch, 0, (canvas.marker_y - frame.height) * pitch);
+
+    // The marker uses the same scanline across its full height.
+    auto* marker_row = pixels.data() + canvas.marker_y * pitch;
     for (int bit = 0; bit < kMarkerBits; ++bit) {
         const uint8_t v = (marker >> (kMarkerBits - 1 - bit)) & 1 ? 255 : 0;
         const int left = bit * canvas.width / kMarkerBits;
         const int right = (bit + 1) * canvas.width / kMarkerBits;
-        for (int y = canvas.marker_y; y < canvas.height; ++y) {
-            auto* pixel = pixels.data() + y * pitch + static_cast<size_t>(left) * kColorBytes;
-            for (int x = left; x < right; ++x, pixel += kColorBytes) {
-                pixel[0] = pixel[1] = pixel[2] = v;
-                pixel[3] = 255;
-            }
+        auto* pixel = marker_row + static_cast<size_t>(left) * kColorBytes;
+        for (int x = left; x < right; ++x, pixel += kColorBytes) {
+            pixel[0] = pixel[1] = pixel[2] = v;
+            pixel[3] = 255;
         }
     }
-    return pixels;
+    for (int y = canvas.marker_y + 1; y < canvas.height; ++y)
+        std::memcpy(pixels.data() + y * pitch, marker_row, pitch);
 }
 
-bool restore_pixels(const H264DecodedFrame& decoded, CapturedFrame& frame, Canvas canvas, uint64_t expected) {
+bool restore_pixels(H264DecodedFrame& decoded, CapturedFrame& frame, Canvas canvas, uint64_t expected) {
     const size_t pitch = static_cast<size_t>(canvas.width) * kColorBytes;
     if (decoded.width != canvas.width || decoded.height != canvas.height ||
         decoded.bgra.size() != pitch * canvas.height) return false;
@@ -136,10 +155,14 @@ bool restore_pixels(const H264DecodedFrame& decoded, CapturedFrame& frame, Canva
     if (marker != expected) return false;
 
     const size_t content_pitch = static_cast<size_t>(frame.width) * kColorBytes;
-    frame.bgra.resize(content_pitch * frame.height);
-    for (int y = 0; y < frame.height; ++y) {
-        std::memcpy(frame.bgra.data() + y * content_pitch, decoded.bgra.data() + y * pitch, content_pitch);
+    // Reuse the verified surface buffer, compacting padded rows if necessary.
+    if (content_pitch != pitch) {
+        auto* pixels = decoded.bgra.data();
+        for (int y = 1; y < frame.height; ++y)
+            std::memmove(pixels + y * content_pitch, pixels + y * pitch, content_pitch);
     }
+    decoded.bgra.resize(content_pitch * frame.height);
+    frame.bgra = std::move(decoded.bgra);
     black_masks(frame);
     return true;
 }
@@ -161,6 +184,7 @@ public:
         encoder_.reset();
         decoder_.reset();
         tracked_.clear();
+        std::vector<uint8_t>().swap(canvas_pixels_);
         width_ = height_ = 0;
         last_qpc_ = -1;
     }
@@ -169,39 +193,55 @@ public:
         return width_ != frame.width || height_ != frame.height;
     }
 
+    bool can_submit() {
+        trim();
+        return tracked_.size() < kInFlightLimit;
+    }
+
     template<class Send>
     bool submit(CapturedFrame frame, RtcLoopback& rtc, Send send, std::string& error) {
-        trim();
         const int64_t qpc_us = static_cast<int64_t>(std::llround(frame.captured_s * 1'000'000.0));
-        if (qpc_us <= last_qpc_) return true;
+        if (frame.timing.source_started_s != 0) frame.timing.rtc_started_s = monotonic_seconds();
         const Canvas canvas = canvas_for(frame);
         if (resize_needed(frame)) {
             reset();
             width_ = frame.width;
             height_ = frame.height;
             const int bitrate = std::clamp(canvas.width * canvas.height * 4, 500'000, 12'000'000);
-            if (!encoder_.open(canvas.width, canvas.height, 30, bitrate, error) ||
+            if (!encoder_.open(canvas.width, canvas.height, 30, bitrate, error,
+                               frame.timing.source_started_s != 0, frame.timing.prefer_software_codecs) ||
                 !decoder_.open(canvas.width, canvas.height, error)) return false;
         }
-        if (tracked_.size() >= kInFlightLimit) return true;
-
+        if (qpc_us <= last_qpc_) return true;
         const uint64_t marker = (static_cast<uint64_t>(frame.seq) << 32) | marker_check(epoch_, qpc_us, frame);
         // The source capture is already masked. Apply the attached masks again
         // before entering the codec, then repeat after the lossy reconstruction.
         black_masks(frame);
-        auto pixels = make_canvas(frame, canvas, marker);
+        write_canvas(frame, canvas, marker, canvas_pixels_);
+        if (frame.timing.source_started_s != 0) frame.timing.rtc_canvas_ready_s = monotonic_seconds();
         std::vector<uint8_t>().swap(frame.bgra);
         std::vector<uint8_t>().swap(frame.jpeg);
         const bool first = last_qpc_ < 0;
         last_qpc_ = qpc_us;
         tracked_.push_back({std::move(frame), qpc_us, marker, Clock::now() + kMetadataAge});
         std::vector<H264AccessUnit> packets;
-        if (!encoder_.encode(pixels, qpc_us, first, packets, error)) return false;
+        if (!encoder_.encode(canvas_pixels_, qpc_us, first, packets, error)) return false;
+        auto& input_timing = tracked_.back().frame.timing;
+        if (input_timing.source_started_s != 0) input_timing.rtc_encode_ready_s = monotonic_seconds();
 
         for (const auto& packet : packets) {
             const auto meta = find_qpc(packet.timestamp_us);
             if (meta == tracked_.end()) continue;
-            const auto sent = send(packet, rtp_stamp(meta->time_us));
+            auto& timing = meta->frame.timing;
+            timing.rtc_x264_applied = encoder_.uses_x264();
+            if (timing.source_started_s != 0) {
+                timing.rtc_packet_bytes = packet.annex_b.size();
+                timing.rtc_keyframe = packet.keyframe;
+                timing.rtc_fast_mode_applied = encoder_.fast_mode_applied_for_test();
+                timing.rtc_encoder_workers = encoder_.worker_count_for_test();
+                timing.rtc_encoder_output_probe = static_cast<int>(packet.output_probe_for_test);
+            }
+            const auto sent = send(packet, rtp_stamp(meta->time_us), timing);
             if (!sent) return true; // A privacy hold or epoch change cancelled this input.
             if (!*sent) {
                 error = rtc.failure();
@@ -225,8 +265,13 @@ public:
             meta->received = true;
 
             std::vector<H264DecodedFrame> decoded;
+            auto& timing = meta->frame.timing;
+            if (timing.source_started_s != 0) {
+                timing.rtp_callback_s = std::chrono::duration<double>(packet->received_at.time_since_epoch()).count();
+                timing.rtp_received_s = monotonic_seconds();
+            }
             if (!decoder_.decode(packet->annex_b, meta->time_us, decoded, error)) return false;
-            for (const auto& image : decoded) {
+            for (auto& image : decoded) {
                 const auto original = find_qpc(image.timestamp_us);
                 if (original == tracked_.end() || !original->received) continue;
                 auto frame = std::move(original->frame);
@@ -236,6 +281,7 @@ public:
                     error = "Decoded WebRTC frame did not match the capture stamp";
                     return false;
                 }
+                if (frame.timing.source_started_s != 0) frame.timing.decoded_ready_s = monotonic_seconds();
                 latest = std::move(frame);
             }
         }
@@ -258,6 +304,7 @@ private:
     H264Encoder encoder_;
     H264Decoder decoder_;
     std::deque<TrackedFrame> tracked_;
+    std::vector<uint8_t> canvas_pixels_;
     int width_ = 0, height_ = 0;
     int64_t last_qpc_ = -1;
 };
@@ -270,11 +317,10 @@ struct VisualMedia::Impl {
 
     std::mutex lifecycle;
     mutable std::mutex state;
-    struct Wake {
-        std::condition_variable changed;
-        std::atomic_bool video_arrived{false};
-    };
-    std::shared_ptr<Wake> wake = std::make_shared<Wake>();
+    // One worker drains the pending frame and the receive queue. An event
+    // remembers a callback that arrives before the worker starts waiting.
+    const std::shared_ptr<ecu::win::Handle> wake =
+        std::make_shared<ecu::win::Handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     std::thread thread;
     uint64_t generation = 0;
     uint64_t privacy_generation = 0;
@@ -307,10 +353,7 @@ struct VisualMedia::Impl {
 
     void process(uint64_t expected, const std::string& session_epoch) {
         const auto rtc = std::make_shared<RtcLoopback>(notify_control, [wake = wake] {
-            // Keep the media source callback independent of encoder state. The
-            // timed wait remains a fallback when arrival races with entering it.
-            wake->video_arrived.store(true);
-            wake->changed.notify_one();
+            SetEvent(wake->h);
         });
         std::string error;
         if (!rtc->start(kStartupTimeout, error)) {
@@ -326,20 +369,17 @@ struct VisualMedia::Impl {
         Stream stream(session_epoch);
         uint64_t last_privacy = 0;
         for (;;) {
-            std::optional<CapturedFrame> frame;
             uint64_t privacy = 0;
+            bool resize = false;
             {
-                std::unique_lock lock(state);
-                wake->changed.wait_for(lock, kPollInterval, [&] {
-                    return !current(expected) || pending || privacy_generation != last_privacy || wake->video_arrived.load();
-                });
+                std::lock_guard lock(state);
                 if (!current(expected)) break;
-                wake->video_arrived.store(false);
                 privacy = privacy_generation;
-                frame = std::exchange(pending, std::nullopt);
-                if (frame && stream.resize_needed(*frame)) output.reset();
+                if (pending && frame_expired(*pending)) pending.reset();
+                resize = pending && stream.resize_needed(*pending);
+                if (resize) output.reset();
             }
-            if (privacy != last_privacy || (frame && stream.resize_needed(*frame))) {
+            if (privacy != last_privacy || resize) {
                 stream.reset();
                 last_privacy = privacy;
             }
@@ -349,9 +389,12 @@ struct VisualMedia::Impl {
                 break;
             }
 
-            const auto send = [&](const H264AccessUnit& packet, uint32_t timestamp) -> std::optional<bool> {
+            const auto send = [&](const H264AccessUnit& packet, uint32_t timestamp, CaptureTiming& timing)
+                -> std::optional<bool> {
                 std::lock_guard lock(state);
                 if (!current(expected) || privacy_generation != privacy) return std::nullopt;
+                if (timing.source_started_s != 0 && timing.rtp_send_started_s == 0)
+                    timing.rtp_send_started_s = monotonic_seconds();
                 return rtc->send_h264(packet.annex_b, timestamp);
             };
             std::optional<CapturedFrame> received;
@@ -359,21 +402,32 @@ struct VisualMedia::Impl {
                 report(expected, error.empty() ? "WebRTC media processing failed" : std::move(error));
                 break;
             }
-            if (received) {
-                bool published = false;
-                {
-                    std::lock_guard lock(state);
-                    if (current(expected) && privacy_generation == privacy) {
+            std::optional<CapturedFrame> frame;
+            bool published = false;
+            {
+                std::lock_guard lock(state);
+                if (!current(expected)) break;
+                if (privacy_generation == privacy) {
+                    if (pending && frame_expired(*pending)) pending.reset();
+                    const bool resize_pending = pending && stream.resize_needed(*pending);
+                    if (resize_pending) output.reset();
+                    else if (received) {
                         output = std::move(received);
                         published = true;
                     }
+                    // Leave the latest raw capture in its single slot until a
+                    // decoded or expired in-flight record frees space.
+                    if (pending && (resize_pending || stream.can_submit()))
+                        frame = std::exchange(pending, std::nullopt);
                 }
-                if (published && notify_frame) notify_frame();
             }
+            if (published && notify_frame) notify_frame();
             if (frame && !stream.submit(std::move(*frame), *rtc, send, error)) {
                 report(expected, error.empty() ? "WebRTC media processing failed" : std::move(error));
                 break;
             }
+            // Poll connection health if the transport has no frames to signal.
+            WaitForSingleObject(wake->h, kPollIntervalMs);
         }
         rtc->stop();
     }
@@ -383,11 +437,14 @@ struct VisualMedia::Impl {
             uint64_t expected = 0;
             std::string session_epoch;
             {
-                std::unique_lock lock(state);
-                wake->changed.wait(lock, [&] { return stopping || !epoch.empty(); });
+                std::lock_guard lock(state);
                 if (stopping) return;
                 expected = generation;
                 session_epoch = epoch;
+            }
+            if (session_epoch.empty()) {
+                WaitForSingleObject(wake->h, INFINITE);
+                continue;
             }
             try {
                 process(expected, session_epoch);
@@ -420,6 +477,10 @@ void VisualMedia::start(std::string epoch) {
             impl_->fault = "Invalid WebRTC media epoch";
             return;
         }
+        if (!*impl_->wake) {
+            impl_->fault = "Unable to create the WebRTC media wake event";
+            return;
+        }
         if (impl_->epoch == epoch) return;
         impl_->epoch = std::move(epoch);
         ++impl_->generation;
@@ -437,7 +498,7 @@ void VisualMedia::start(std::string epoch) {
             return;
         }
     }
-    impl_->wake->changed.notify_one();
+    SetEvent(impl_->wake->h);
 }
 
 void VisualMedia::stop() {
@@ -450,7 +511,7 @@ void VisualMedia::stop() {
         impl_->active_rtc.reset();
         impl_->clear_frames();
     }
-    impl_->wake->changed.notify_one();
+    if (*impl_->wake) SetEvent(impl_->wake->h);
     if (impl_->thread.joinable()) impl_->thread.join();
     std::lock_guard lock(impl_->state);
     impl_->stopping = false;
@@ -477,7 +538,7 @@ void VisualMedia::submit(CapturedFrame frame) {
     } else {
         impl_->pending = std::move(frame);
     }
-    impl_->wake->changed.notify_one();
+    SetEvent(impl_->wake->h);
 }
 
 std::optional<CapturedFrame> VisualMedia::poll_frame() {

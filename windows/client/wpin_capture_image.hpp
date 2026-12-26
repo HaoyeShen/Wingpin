@@ -29,14 +29,18 @@ public:
     void prepare(CapturedFrame& frame, const uint8_t* pixels, bool encode_jpeg, float quality) {
         const auto bytes = static_cast<size_t>(frame.width) * frame.height * 4;
         const bool same_size = width_ == frame.width && height_ == frame.height && previous_.size() == bytes;
-        identical_ = encode_jpeg && same_size && !jpeg_.empty() &&
+        const bool check_jpeg_reuse = encode_jpeg && same_size && !jpeg_.empty();
+        constexpr size_t bytes_4k = size_t{3840} * 2160 * 4;
+        const bool reuse_compared_rows = check_jpeg_reuse && bytes >= bytes_4k;
+        identical_ = check_jpeg_reuse && !reuse_compared_rows &&
                      std::memcmp(previous_.data(), pixels, bytes) == 0;
         if (identical_) {
             frame.changed = false;
             std::ranges::fill(frame.changed_rect, 0);
         } else {
             frame.changed = compute_changed_rect(same_size ? previous_.data() : nullptr, pixels,
-                                                 frame.width, frame.height, frame.changed_rect);
+                                                 frame.width, frame.height, frame.changed_rect,
+                                                 reuse_compared_rows ? &identical_ : nullptr);
         }
         if (!encode_jpeg) {
             jpeg_.clear();

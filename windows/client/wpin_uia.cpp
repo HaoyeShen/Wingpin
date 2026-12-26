@@ -10,7 +10,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <initializer_list>
+#include <memory>
+#include <tuple>
 
 using Microsoft::WRL::ComPtr;
 
@@ -149,8 +152,24 @@ struct PasswordScan {
     bool retry_live = false;
 };
 
+class MaskScanTimer {
+public:
+    explicit MaskScanTimer(double* elapsed) : elapsed_(elapsed), start_(elapsed ? Clock::now() : Clock::time_point{}) {}
+    ~MaskScanTimer() {
+        if (elapsed_) *elapsed_ = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+    }
+    MaskScanTimer(const MaskScanTimer&) = delete;
+    MaskScanTimer& operator=(const MaskScanTimer&) = delete;
+
+private:
+    using Clock = std::chrono::steady_clock;
+    double* elapsed_;
+    Clock::time_point start_;
+};
+
 PasswordScan read_password_rects(IUIAutomationElementArray* found, const RECT& window,
-                                 std::vector<MaskRect>& masks, bool cached) {
+                                 std::vector<MaskRect>& masks, bool cached, MaskScanTrace* trace) {
+    const MaskScanTimer timer(trace ? (cached ? &trace->uia_cached_read_ms : &trace->uia_live_read_ms) : nullptr);
     int len = 0;
     if (FAILED(found->get_Length(&len))) return {"uia_password_scan_incomplete", cached};
     if (len < 0 || len > 512) return {"uia_password_scan_incomplete"};
@@ -174,6 +193,17 @@ PasswordScan read_password_rects(IUIAutomationElementArray* found, const RECT& w
         }
     }
     return {};
+}
+
+void remove_duplicate_masks(std::vector<MaskRect>& masks) {
+    if (masks.size() < 2) return;
+    const auto key = [](const MaskRect& mask) { return std::tie(mask.x, mask.y, mask.w, mask.h); };
+    std::sort(masks.begin(), masks.end(), [&](const MaskRect& left, const MaskRect& right) {
+        return key(left) < key(right);
+    });
+    masks.erase(std::unique(masks.begin(), masks.end(), [&](const MaskRect& left, const MaskRect& right) {
+        return key(left) == key(right);
+    }), masks.end());
 }
 
 ComPtr<IUIAutomationCacheRequest> element_cache_request(IUIAutomation* uia, AutomationElementMode mode,
@@ -206,13 +236,19 @@ IUIAutomationCondition* password_condition(IUIAutomation* uia) {
 }
 
 const char* read_password_root(IUIAutomation* uia, HWND hwnd, ComPtr<IUIAutomationElement>& root,
-                               BOOL& is_password, std::string& provider_desc) {
+                               BOOL& is_password, bool include_provider, std::string& provider_desc) {
     provider_desc.clear();
     // Keep a full reference in the returned snapshot so it can search descendants.
-    thread_local ComPtr<IUIAutomationCacheRequest> request;
+    thread_local ComPtr<IUIAutomationCacheRequest> password_only_request;
+    thread_local ComPtr<IUIAutomationCacheRequest> password_and_provider_request;
+    auto& request = include_provider ? password_and_provider_request : password_only_request;
     if (!request) {
-        request = element_cache_request(uia, AutomationElementMode_Full,
-                                        {UIA_IsPasswordPropertyId, UIA_ProviderDescriptionPropertyId});
+        if (include_provider) {
+            request = element_cache_request(uia, AutomationElementMode_Full,
+                                            {UIA_IsPasswordPropertyId, UIA_ProviderDescriptionPropertyId});
+        } else {
+            request = element_cache_request(uia, AutomationElementMode_Full, {UIA_IsPasswordPropertyId});
+        }
     }
     if (request) {
         ComPtr<IUIAutomationElement> snapshot;
@@ -225,14 +261,16 @@ const char* read_password_root(IUIAutomation* uia, HWND hwnd, ComPtr<IUIAutomati
             if (valid) is_password = value.boolVal == VARIANT_TRUE;
             VariantClear(&value);
             if (valid) {
-                BSTR bdesc = nullptr;
-                if (SUCCEEDED(snapshot->get_CachedProviderDescription(&bdesc)) && bdesc) {
-                    provider_desc = bstr_to_utf8(bdesc);
-                    SysFreeString(bdesc);
-                }
-                if (provider_desc.empty() && SUCCEEDED(snapshot->get_CurrentProviderDescription(&bdesc)) && bdesc) {
-                    provider_desc = bstr_to_utf8(bdesc);
-                    SysFreeString(bdesc);
+                if (include_provider) {
+                    const auto read_description = [&](bool cached) {
+                        BSTR raw = nullptr;
+                        const auto desc_hr = cached ? snapshot->get_CachedProviderDescription(&raw)
+                                                    : snapshot->get_CurrentProviderDescription(&raw);
+                        const std::unique_ptr<OLECHAR, decltype(&SysFreeString)> description(raw, &SysFreeString);
+                        if (SUCCEEDED(desc_hr)) provider_desc = bstr_to_utf8(description.get());
+                    };
+                    read_description(true);
+                    if (provider_desc.empty()) read_description(false);
                 }
                 root = std::move(snapshot);
                 return nullptr;
@@ -244,15 +282,25 @@ const char* read_password_root(IUIAutomation* uia, HWND hwnd, ComPtr<IUIAutomati
     return nullptr;
 }
 
-ComPtr<IUIAutomationElementArray> password_snapshot(IUIAutomation* uia, IUIAutomationElement* root,
-                                                   IUIAutomationCondition* condition) {
-    thread_local ComPtr<IUIAutomationCacheRequest> cache;
+ComPtr<IUIAutomationElementArray> find_password_elements(IUIAutomation* uia, IUIAutomationElement* root,
+                                                         IUIAutomationCondition* condition, bool cache_geometry,
+                                                         double* elapsed) {
+    thread_local ComPtr<IUIAutomationCacheRequest> geometry_request;
+    thread_local ComPtr<IUIAutomationCacheRequest> reference_request;
+    auto& cache = cache_geometry ? geometry_request : reference_request;
     if (!cache) {
-        cache = element_cache_request(uia, AutomationElementMode_None,
-                                     {UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId});
+        if (cache_geometry) {
+            cache = element_cache_request(uia, AutomationElementMode_None,
+                                         {UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId});
+        } else {
+            // Preserve the Raw View filter when obtaining references for live geometry.
+            cache = element_cache_request(uia, AutomationElementMode_Full, {UIA_IsPasswordPropertyId});
+        }
     }
+    if (!cache) return {};
     ComPtr<IUIAutomationElementArray> found;
-    if (!cache || FAILED(root->FindAllBuildCache(TreeScope_Descendants, condition, cache.Get(), found.GetAddressOf()))) {
+    const MaskScanTimer timer(elapsed);
+    if (FAILED(root->FindAllBuildCache(TreeScope_Descendants, condition, cache.Get(), found.GetAddressOf()))) {
         return {};
     }
     return found;
@@ -280,44 +328,72 @@ bool find_password_masks(HWND hwnd, std::vector<MaskRect>& out_rects, std::strin
         return false;
     };
     uia_guard::WindowScanState guard_state;
-    if (uia_guard::try_fast_password_masks(hwnd, guard_state, out_rects)) {
-        RECT after{};
-        if (!GetWindowRect(hwnd, &after) || !EqualRect(&wr, &after) || !EqualRect(&wr, &guard_state.wr))
-            return fail("window_geometry_changed");
-        return true;
+    auto* trace = capture_detail::mask_scan_trace;
+    if (trace) {
+        wchar_t full_uia[2]{};
+        trace->full_uia_requested_for_test =
+            GetEnvironmentVariableW(L"WPIN_BENCH_FULL_UIA", full_uia, 2) == 1 && full_uia[0] == L'1';
+        if (trace->full_uia_requested_for_test) uia_guard::invalidate_window(hwnd);
+    }
+    {
+        const MaskScanTimer timer(trace ? &trace->guard_ms : nullptr);
+        if (uia_guard::try_fast_password_masks(hwnd, guard_state, out_rects)) {
+            RECT after{};
+            if (!GetWindowRect(hwnd, &after) || !EqualRect(&wr, &after) || !EqualRect(&wr, &guard_state.wr))
+                return fail("window_geometry_changed");
+            remove_duplicate_masks(out_rects);
+            return true;
+        }
     }
 
     EnumChildCtx ctx{hwnd, wr, &out_rects, nullptr, false, 0};
-    EnumChildWindows(hwnd, child_enum_proc, reinterpret_cast<LPARAM>(&ctx));
+    {
+        const MaskScanTimer timer(trace ? &trace->native_enum_ms : nullptr);
+        EnumChildWindows(hwnd, child_enum_proc, reinterpret_cast<LPARAM>(&ctx));
+    }
     if (ctx.mask_scan_failed) return fail("native_mask_scan_failed");
 
-    IUIAutomation* uia = uia_instance();
-    if (!uia) return fail("uia_unavailable");
+    IUIAutomation* uia = nullptr;
     ComPtr<IUIAutomationElement> root;
     BOOL root_password = FALSE;
     std::string provider_desc;
-    if (const auto* reason = read_password_root(uia, hwnd, root, root_password, provider_desc)) return fail(reason);
+    if (trace) trace->used_uia = true;
+    {
+        const MaskScanTimer timer(trace ? &trace->uia_root_ms : nullptr);
+        uia = uia_instance();
+        if (!uia) return fail("uia_unavailable");
+        const bool include_provider = guard_state.eligible && guard_state.scan_ok;
+        if (const auto* reason = read_password_root(uia, hwnd, root, root_password, include_provider, provider_desc))
+            return fail(reason);
+    }
     if (root_password) out_rects.push_back({0, 0, wr.right - wr.left, wr.bottom - wr.top});
 
-    auto* cond = password_condition(uia);
-    if (!cond) return fail("uia_password_condition_failed");
-    const auto native_count = out_rects.size();
     PasswordScan result{"uia_password_scan_failed", true};
-    if (const auto snapshot = password_snapshot(uia, root.Get(), cond)) {
-        result = read_password_rects(snapshot.Get(), wr, out_rects, true);
-    }
-    if (result.retry_live) {
-        // A failed cached read is not an empty password set. Start the original full
-        // search again and discard everything from the incomplete snapshot.
-        out_rects.resize(native_count);
-        ComPtr<IUIAutomationElementArray> found;
-        if (FAILED(root->FindAll(TreeScope_Descendants, cond, found.GetAddressOf())) || !found)
-            return fail("uia_password_scan_failed");
-        result = read_password_rects(found.Get(), wr, out_rects, false);
+    {
+        const MaskScanTimer timer(trace ? &trace->uia_descendants_ms : nullptr);
+        auto* cond = password_condition(uia);
+        if (!cond) return fail("uia_password_condition_failed");
+        const auto native_count = out_rects.size();
+        if (const auto snapshot = find_password_elements(uia, root.Get(), cond, true,
+                                                        trace ? &trace->uia_build_cache_ms : nullptr)) {
+            result = read_password_rects(snapshot.Get(), wr, out_rects, true, trace);
+        }
+        if (result.retry_live) {
+            // Discard the incomplete geometry snapshot and search the same Raw View again.
+            out_rects.resize(native_count);
+            if (trace) trace->used_live_fallback = true;
+            const auto found = find_password_elements(uia, root.Get(), cond, false,
+                                                       trace ? &trace->uia_live_find_ms : nullptr);
+            if (!found) return fail("uia_password_scan_failed");
+            result = read_password_rects(found.Get(), wr, out_rects, false, trace);
+        }
     }
     if (result.error) return fail(result.error);
     RECT after{};
     if (!GetWindowRect(hwnd, &after) || !EqualRect(&wr, &after)) return fail("window_geometry_changed");
+    // Win32 and UIA can report the same physical rectangle. Preserve every
+    // unique rectangle so duplicate entries cannot prevent cache validation.
+    remove_duplicate_masks(out_rects);
     uia_guard::record_verified_scan(guard_state, provider_desc, root_password != FALSE, out_rects);
     return true;
 }
@@ -410,7 +486,18 @@ ControlSnapshot query_controls(HWND hwnd, int max_items) {
         if (!snap.controls.empty()) snap.inspection_ok = true;
     }
 
-    // Mirror macOS AXSecureTextField security rule: when a password field exists, redact entire table!
+    // The control list has a narrower view and an item limit. Verify the privacy
+    // boundary separately before returning any table without a detected password.
+    if (snap.inspection_ok && !snap.has_password_field) {
+        std::vector<MaskRect> masks;
+        if (!find_password_masks(hwnd, masks, snap.error)) {
+            snap.controls.clear();
+            snap.inspection_ok = false;
+            return snap;
+        }
+        snap.has_password_field = !masks.empty();
+    }
+
     if (snap.has_password_field) {
         snap.controls.clear();
         snap.error = "password_field_present";
