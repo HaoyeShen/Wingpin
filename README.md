@@ -1,6 +1,6 @@
 # Wingpin 1.3.23（macOS & Windows x64）
 
-Wingpin（WPin）现已支持 **Apple Silicon Mac（macOS 14 及以上）** 与 **Windows x64（安装版 `1.3.23.28` / R28）**，不再仅面向 Apple Silicon Mac。两端均基于自研 C++20 后端与原生客户端，运行时无需另装 Python。
+Wingpin（WPin）现已支持 **Apple Silicon Mac（macOS 14 及以上）** 与 **Windows x64（安装版 `1.3.23.29` / R29）**，不再仅面向 Apple Silicon Mac。两端均基于自研 C++20 后端与原生客户端，运行时无需另装 Python。
 
 ## macOS（Apple Silicon · 构建 27）
 
@@ -8,13 +8,13 @@ Wingpin（WPin）现已支持 **Apple Silicon Mac（macOS 14 及以上）** 与 
 
 本版修复了确认删除任务记录时的点击问题。新增控制台共享预览，改进多指针显示、浏览器操作与实时协作。
 
-## Windows x64（安装包 · `1.3.23.28` / 修订 R28）
+## Windows x64（安装包 · `1.3.23.29` / 修订 R29）
 
-原生 Win32 C++20 自解压安装程序（不再发布便携压缩包），默认安装至 `%LOCALAPPDATA%\Programs\Wingpin`（无需管理员权限），自动创建桌面与开始菜单快捷方式并注册「应用与功能」卸载项，升级时保留原有偏好与已保存的 API 密钥。内含自研 `WPinGfx`、隐私遮罩、Win32/UIA 客户端、WebRTC 实时视觉通道与 C++20 后端，无需另装 Python。
+原生 Win32 C++20 自解压安装程序，默认安装至 `%LOCALAPPDATA%\Programs\Wingpin`（无需管理员权限），自动创建桌面与开始菜单快捷方式并注册「应用与功能」卸载项，升级时保留原有偏好与已保存的 API 密钥。内含自研 `WPinGfx`、隐私遮罩、Win32/UIA 客户端、WebRTC 实时视觉通道与 C++20 后端，无需另装 Python。
 
-**[下载 Wingpin 1.3.23.28 Windows x64 安装包 · 7.8 MB](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r28/Wingpin-1.3.23.28-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r28/Wingpin-1.3.23.28-Setup-x64.exe.sha256)　[Windows 说明与验收范围](v1.3.23-windows/)　[对应源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
+**[下载 Wingpin 1.3.23.29 Windows x64 安装包 · 7.8 MB](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r29/Wingpin-1.3.23.29-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r29/Wingpin-1.3.23.29-Setup-x64.exe.sha256)　[Windows 说明与验收范围](v1.3.23-windows/)　[对应源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
 
-SHA-256：`0d7ddb0b38d198e8a0a0d616d8475e29c7d6b1594a2859570689a160a5d9560a`。已完成 Windows 10 Pro 22H2（Build 19045）实机验收：`--screen` 整屏双窗/遮罩/急停通过、隔离卸载目录完全清除（`iso_removed=true`）、默认启用 TurboJPEG（720p `5.31→2.27 ms`）、x264 `CQP=22` 与 4K 前缀比较；精确 512 项 HWND 映射与跨进程存活 `OBJID_WINDOW` 销毁校验下非模型延迟 `160/160 = 100% < 50 ms`（`PrintWindow` 后台 `22.41–26.40 / 32.79–33.46 ms`、WebRTC `29.76–32.14 / 39.56–43.10 ms`；低延迟单窗后台 `23.97–24.76 / 30.24–33.52 ms`、WebRTC `27.31–28.06 / 33.28–33.68 ms`），并保留前端 60fps 动效、冷启动加速与 WGC/PrintWindow 实测选型。Windows 11 待实机验收；Build 19045 不支持单应用音频隔离。
+SHA-256：`53bcc1ae6572b085fc338a4992b278904817c870127662ab64fcf705b46b02c8`。在 R28（默认 TurboJPEG、x264 `CQP=22`、精确 512 项 HWND 映射与跨进程销毁归因、4K 前缀比较）基础上，合入 macOS 视觉风格对齐（`LiquidBackdrop`、`SettingsGlass`、`SettingsPalette`、`SettingsButtonSurface`、`CanopySwitch`）、点击反馈与指针特效（`ConsolePressFeedback`、`AzurePointer`、`CometTrail`、`ClickSparkView`）、UX4 修复与实时协作/捕获路径更新。已在 **Windows 10 Home（Build 19045，8 核，Intel UHD Graphics `D3D11-HW`）** 完成全量实机验收：隔离安装/卸载（`file_count=26`、`FileVersion=1.3.23.29`、`iso_removed=true`）、`--self-test`（`D3D11-HW`、`render_p50=6.70 ms`、`55` 截图）、10 组单测/边界/安全测试（`security_guard_test ok=true`）、`microbench`、`--screen`（`Display-GDI 1280×802`）全过；4× 交错非模型延迟 **`160/160 = 100.0% < 50 ms`**、**`157/160 = 98.1% < 20 ms`**（后台 `10.07–15.09 / 14.21–17.64 ms`，实时 `jpeg` `9.99–16.38 / 10.89–18.22 ms`）。Windows 11 及独显实机待验收；Build 19045 不支持单应用音频隔离。
 
 ## 安装与升级（macOS）
 
