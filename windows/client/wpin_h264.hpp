@@ -24,6 +24,10 @@ struct H264DecodedFrame {
     int width = 0;
     int height = 0;
     int64_t timestamp_us = 0;
+    // Tight, top-down BT.601 limited-range NV12, only for explicitly opted-in callers.
+    std::vector<uint8_t> nv12;
+    bool materialize_bgra();
+    std::vector<uint8_t> marker_bgra(int top, int rows) const;
 };
 
 // Use each codec on one worker thread. Reopen after a session or size change.
@@ -52,7 +56,7 @@ private:
 };
 
 // Pass complete Annex B access units in presentation order from this encoder.
-// The first input must be an IDR with SPS and PPS. Output is tight top-down BGRA.
+// The first input must be an IDR with SPS and PPS. Output defaults to tight top-down BGRA.
 class H264Decoder {
 public:
     H264Decoder();
@@ -60,7 +64,7 @@ public:
     H264Decoder(const H264Decoder&) = delete;
     H264Decoder& operator=(const H264Decoder&) = delete;
 
-    bool open(int width, int height, std::string& error);
+    bool open(int width, int height, std::string& error, bool prefer_nv12 = false);
     bool decode(std::span<const uint8_t> annex_b, int64_t timestamp_us,
                 std::vector<H264DecodedFrame>& frames, std::string& error);
     void reset();

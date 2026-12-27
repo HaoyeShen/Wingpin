@@ -258,7 +258,7 @@ BOOL CALLBACK collect_window(HWND hwnd, LPARAM lp) {
     DWORD pid = 0;
     const DWORD thread = GetWindowThreadProcessId(hwnd, &pid);
     RECT bounds{};
-    if (!thread || !pid || !GetWindowRect(hwnd, &bounds)) return FALSE;
+    if (!thread || !pid || !GetWindowRect(hwnd, &bounds)) return IsWindow(hwnd) ? FALSE : TRUE;
     if (bounds.left >= bounds.right || bounds.top >= bounds.bottom) return TRUE;
     const bool owned = pid == scan.own_pid;
     if (owned && !scan.decorative_overlays.empty() &&
@@ -273,7 +273,7 @@ BOOL CALLBACK collect_window(HWND hwnd, LPARAM lp) {
     RECT intersection{};
     if (!IntersectRect(&intersection, &extent, &scan.display)) return TRUE;
     DWORD cloaked = 0;
-    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) return FALSE;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) return IsWindow(hwnd) ? FALSE : TRUE;
     if (cloaked) return TRUE;
     if (scan.windows.size() >= window_limit) return FALSE;
     scan.windows.push_back({{hwnd, pid, bounds}, thread, owned, extent});

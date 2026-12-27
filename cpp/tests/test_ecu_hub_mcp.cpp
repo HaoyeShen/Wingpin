@@ -414,6 +414,12 @@ int main() {
     assert(list_resp && list_resp->get("result")->get("tools")->as_array().size() == 14);
 
     const auto schemas = ecu::json::dump(*list_resp->get("result")->get("tools"));
+#ifdef _WIN32
+    for (const auto* marker : {"press ctrl+a", "press ctrl+f", "press shift+tab", "press ctrl+l", "双 Esc"})
+        assert(instructions.find(marker) != std::string::npos);
+    assert(schemas.find("press ctrl+l") != std::string::npos);
+    assert(instructions.find("cmd+l") == std::string::npos && schemas.find("cmd+l") == std::string::npos);
+#endif
     for (const auto* marker : {"after_turn", "目标明确", "缺图", "240", "wait_ms"})
         assert(schemas.find(marker) != std::string::npos);
 

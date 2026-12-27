@@ -794,6 +794,25 @@ int H264Encoder::worker_count_for_test() const { return impl_ ? impl_->worker_co
 
 void H264Encoder::reset() { impl_.reset(); }
 
+bool H264DecodedFrame::materialize_bgra() {
+    if (nv12.empty()) return true;
+    if (!dimensions_valid(width, height) || nv12.size() != static_cast<size_t>(width) * height * 3 / 2)
+        return false;
+    bgra.resize(static_cast<size_t>(width) * height * 4);
+    bgra_from_nv12(nv12, width, Layout{width, height, 0, 0}, width, height, bgra.data());
+    std::vector<uint8_t>().swap(nv12);
+    return true;
+}
+
+std::vector<uint8_t> H264DecodedFrame::marker_bgra(int top, int rows) const {
+    if (!dimensions_valid(width, height) || nv12.size() != static_cast<size_t>(width) * height * 3 / 2 ||
+        top < 0 || rows <= 0 || (top & 1) || (rows & 1) || rows > height || top > height - rows)
+        return {};
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * rows * 4);
+    bgra_from_nv12(nv12, width, Layout{width, height, 0, top}, width, rows, pixels.data());
+    return pixels;
+}
+
 struct H264Decoder::Impl {
     Transform transform;
     Layout sps_layout{};
@@ -801,6 +820,8 @@ struct H264Decoder::Impl {
     std::vector<uint8_t> tight_nv12;
     size_t stride = 0;
     bool began = false;
+    bool prefer_nv12 = false;
+    bool standard_yuv = false;
 
     HRESULT choose_output(bool permit_placeholder) {
         for (DWORD i = 0; i < 32; ++i) {
@@ -831,6 +852,11 @@ struct H264Decoder::Impl {
             if (SUCCEEDED(hr)) {
                 output_layout = layout;
                 stride = pitch;
+                UINT32 range = 0, matrix = 0;
+                standard_yuv = prefer_nv12 && SUCCEEDED(type->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &range)) &&
+                    range == MFNominalRange_16_235 &&
+                    SUCCEEDED(type->GetUINT32(MF_MT_YUV_MATRIX, &matrix)) &&
+                    matrix == MFVideoTransferMatrix_BT601;
                 return S_OK;
             }
         }
@@ -874,6 +900,12 @@ struct H264Decoder::Impl {
         if (nv12.size() < chroma + chroma / 2) return MF_E_INVALID_STREAM_DATA;
         frame.width = width;
         frame.height = height;
+        if (prefer_nv12 && standard_yuv && layout.x == 0 && layout.y == 0 &&
+            layout.width == width && layout.height == height && pitch == static_cast<size_t>(width)) {
+            if (surface) frame.nv12 = std::move(tight_nv12);
+            else frame.nv12.assign(nv12.begin(), nv12.begin() + chroma + chroma / 2);
+            return S_OK;
+        }
         frame.bgra.resize(static_cast<size_t>(width) * height * 4);
         bgra_from_nv12(nv12, pitch, layout, width, height, frame.bgra.data());
         return S_OK;
@@ -905,11 +937,12 @@ struct H264Decoder::Impl {
 H264Decoder::H264Decoder() = default;
 H264Decoder::~H264Decoder() = default;
 
-bool H264Decoder::open(int width, int height, std::string& error) {
+bool H264Decoder::open(int width, int height, std::string& error, bool prefer_nv12) {
     reset();
     error.clear();
     if (!dimensions_valid(width, height)) return fail(error, "Invalid H.264 decoder dimensions");
     auto impl = std::make_unique<Impl>();
+    impl->prefer_nv12 = prefer_nv12;
     auto& transform = impl->transform;
     HRESULT hr = transform.create(kMicrosoftDecoder, width, height);
     if (FAILED(hr)) return fail(error, "Microsoft H.264 decoder is unavailable", hr);

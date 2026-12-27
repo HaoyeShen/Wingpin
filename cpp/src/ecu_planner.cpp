@@ -5,6 +5,7 @@
 
 #ifdef _WIN32
 #include "ecu_win.hpp"
+#include "wpin_shortcuts.hpp"
 #else
 #include <fcntl.h>
 #include <poll.h>
@@ -360,8 +361,13 @@ std::string build_system_prompt(int width, int height, const std::string& mode,
         ss << "直接点可见目标中心，不先移动。click X Y [right|middle] [xN] | double X Y | move X Y | drag X1 Y1 X2 Y2\n"
            << "scroll X Y DX DY（DY>0 上，DY<0 下，DX>0 左，DX<0 右）| press 组合键 | hold 键 | release 键";
         if (!app_only && !windows) ss << " | open \"应用名\"";
-        ss << "\n核对焦点后 type \"整段文本\"，勿重复追加。使用 "
-           << (windows ? "control" : "cmd") << " 组合键，press tab 切字段，press escape 取消。\n";
+#ifdef _WIN32
+        ss << "\n组合键用 ctrl（control）。核对焦点后 type \"整段文本\"，勿重复追加。"
+           << wpin::shortcuts::edit << "\n";
+        if (!fill_only) ss << wpin::shortcuts::app << "\n";
+#else
+        ss << "\n核对焦点后 type \"整段文本\"，勿重复追加。使用 cmd 组合键，press tab 切字段，press escape 取消。\n";
+#endif
         if (fill_only) {
             ss << "只填写，禁用回车、换行、提交或发送。核对填入结果。\n";
         } else {
@@ -1239,8 +1245,15 @@ TaskResult run_task_loop(const TaskRequest& req,
                 }
                 if (host.execute_line) {
                     const auto* keys = pcmd.verb == "press" ? pcmd.args.get("keys") : nullptr;
+#ifdef _WIN32
+                    const bool location_key = keys && keys->is_array() && keys->as_array().size() == 2 &&
+                        (keys->as_array()[0].as_string_or("") == "ctrl" ||
+                         keys->as_array()[0].as_string_or("") == "control") &&
+                        keys->as_array()[1].as_string_or("") == "l";
+#else
                     const bool location_key = keys && keys->is_array() && keys->as_array().size() == 2 &&
                         keys->as_array()[0].as_string_or("") == "cmd" && keys->as_array()[1].as_string_or("") == "l";
+#endif
                     const bool enter_key = keys && keys->is_array() && keys->as_array().size() == 1 &&
                         keys->as_array()[0].as_string_or("") == "return";
                     const auto* text = pcmd.args.get("text");

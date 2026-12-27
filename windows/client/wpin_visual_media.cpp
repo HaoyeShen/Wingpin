@@ -5,6 +5,9 @@
 #include "ecu_win.hpp"
 #include "wpin_h264.hpp"
 #include "wpin_rtc.hpp"
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+#include "wpin_turbojpeg.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -134,18 +137,42 @@ void write_canvas(const CapturedFrame& frame, Canvas canvas, uint64_t marker, st
         std::memcpy(pixels.data() + y * pitch, marker_row, pitch);
 }
 
+bool direct_yuv_enabled() {
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+    wchar_t value[2]{};
+    if (GetEnvironmentVariableW(L"WPIN_R28_WINDOW_TIMING", value, 2) == 1 && value[0] == L'1') return false;
+    wchar_t codec[8]{};
+    const DWORD length = GetEnvironmentVariableW(L"WPIN_JPEG_CODEC", codec, 8);
+    return !(length > 0 && length < 8 && _wcsicmp(codec, L"wic") == 0);
+#else
+    return false;
+#endif
+}
+
 bool restore_pixels(H264DecodedFrame& decoded, CapturedFrame& frame, Canvas canvas, uint64_t expected) {
     const size_t pitch = static_cast<size_t>(canvas.width) * kColorBytes;
-    if (decoded.width != canvas.width || decoded.height != canvas.height ||
-        decoded.bgra.size() != pitch * canvas.height) return false;
+    if (decoded.width != canvas.width || decoded.height != canvas.height) return false;
+    const bool direct_yuv = !decoded.nv12.empty() && !frame.password_masked && frame.password_masks.empty() &&
+        frame.width == canvas.width && frame.height == canvas.marker_y && direct_yuv_enabled();
+    std::vector<uint8_t> marker_pixels;
+    const uint8_t* marker_base = nullptr;
+    if (direct_yuv) {
+        // Convert only the exact eight marker rows with the existing BGRA conversion.
+        marker_pixels = decoded.marker_bgra(canvas.marker_y + 4, 8);
+        if (marker_pixels.size() != pitch * 8) return false;
+        marker_base = marker_pixels.data();
+    } else {
+        if (!decoded.materialize_bgra() || decoded.bgra.size() != pitch * canvas.height) return false;
+        marker_base = decoded.bgra.data() + (canvas.marker_y + 4) * pitch;
+    }
     uint64_t marker = 0;
     for (int bit = 0; bit < kMarkerBits; ++bit) {
         const int left = bit * canvas.width / kMarkerBits;
         const int right = (bit + 1) * canvas.width / kMarkerBits;
         const int x = (left + right) / 2;
         int sum = 0;
-        for (int y = canvas.marker_y + 4; y < canvas.marker_y + 12; ++y) {
-            const auto* p = decoded.bgra.data() + y * pitch + static_cast<size_t>(x) * kColorBytes;
+        for (int y = 0; y < 8; ++y) {
+            const auto* p = marker_base + y * pitch + static_cast<size_t>(x) * kColorBytes;
             sum += p[0] + p[1] + p[2];
         }
         const int average = sum / 24;
@@ -153,6 +180,7 @@ bool restore_pixels(H264DecodedFrame& decoded, CapturedFrame& frame, Canvas canv
         marker = (marker << 1) | static_cast<uint64_t>(average >= 192);
     }
     if (marker != expected) return false;
+    if (direct_yuv) return true;
 
     const size_t content_pitch = static_cast<size_t>(frame.width) * kColorBytes;
     // Reuse the verified surface buffer, compacting padded rows if necessary.
@@ -210,7 +238,9 @@ public:
             const int bitrate = std::clamp(canvas.width * canvas.height * 4, 500'000, 12'000'000);
             if (!encoder_.open(canvas.width, canvas.height, 30, bitrate, error,
                                frame.timing.source_started_s != 0, frame.timing.prefer_software_codecs) ||
-                !decoder_.open(canvas.width, canvas.height, error)) return false;
+                !decoder_.open(canvas.width, canvas.height, error,
+                               frame.timing.prefer_software_codecs && frame.width <= 480 &&
+                               frame.height <= 320 && direct_yuv_enabled())) return false;
         }
         if (qpc_us <= last_qpc_) return true;
         const uint64_t marker = (static_cast<uint64_t>(frame.seq) << 32) | marker_check(epoch_, qpc_us, frame);
@@ -253,7 +283,7 @@ public:
         return true;
     }
 
-    bool receive(RtcLoopback& rtc, std::optional<CapturedFrame>& latest, std::string& error) {
+    bool receive(RtcLoopback& rtc, std::optional<VisualDecodedFrame>& latest, std::string& error) {
         trim();
         for (size_t i = 0; i < kInFlightLimit * 2; ++i) {
             auto packet = rtc.receive_h264();
@@ -282,7 +312,7 @@ public:
                     return false;
                 }
                 if (frame.timing.source_started_s != 0) frame.timing.decoded_ready_s = monotonic_seconds();
-                latest = std::move(frame);
+                latest = VisualDecodedFrame{std::move(frame), std::move(image)};
             }
         }
         return true;
@@ -311,6 +341,33 @@ private:
 
 }  // namespace
 
+void VisualDecodedFrame::encode_jpeg(float quality) {
+    if (!yuv.nv12.empty()) {
+        // NV12 is retained only for a verified, unpadded and unmasked content frame.
+        const auto canvas = canvas_for(frame);
+        if (frame.privacy_held || frame.password_masked || !frame.password_masks.empty() ||
+            frame.width != canvas.width || frame.height != canvas.marker_y ||
+            yuv.width != canvas.width || yuv.height != canvas.height ||
+            yuv.nv12.size() != static_cast<size_t>(canvas.width) * canvas.height * 3 / 2) return;
+#ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
+        if (direct_yuv_enabled()) {
+            thread_local capture_detail::TurboJpegEncoder encoder;
+            frame.jpeg = encoder.encode_nv12(yuv.nv12.data(), frame.width, frame.height, yuv.height, quality);
+            if (!frame.jpeg.empty()) {
+                frame.timing.jpeg_turbo_applied = true;
+                frame.timing.jpeg_nv12_applied = true;
+                return;
+            }
+        }
+#endif
+        if (!yuv.materialize_bgra()) return;
+        yuv.bgra.resize(static_cast<size_t>(frame.width) * frame.height * kColorBytes);
+        frame.bgra = std::move(yuv.bgra);
+        black_masks(frame);
+    }
+    frame.jpeg = encode_realtime_jpeg(frame.bgra.data(), frame.width, frame.height, quality, frame.timing);
+}
+
 struct VisualMedia::Impl {
     Impl(std::function<void()> control, std::function<void()> frame) :
         notify_control(std::move(control)), notify_frame(std::move(frame)) {}
@@ -328,7 +385,8 @@ struct VisualMedia::Impl {
     std::string epoch;
     std::string fault;
     std::shared_ptr<RtcLoopback> active_rtc;
-    std::optional<CapturedFrame> pending, output;
+    std::optional<CapturedFrame> pending;
+    std::optional<VisualDecodedFrame> output;
     const std::function<void()> notify_control;
     const std::function<void()> notify_frame;
 
@@ -397,7 +455,7 @@ struct VisualMedia::Impl {
                     timing.rtp_send_started_s = monotonic_seconds();
                 return rtc->send_h264(packet.annex_b, timestamp);
             };
-            std::optional<CapturedFrame> received;
+            std::optional<VisualDecodedFrame> received;
             if (!stream.receive(*rtc, received, error)) {
                 report(expected, error.empty() ? "WebRTC media processing failed" : std::move(error));
                 break;
@@ -541,7 +599,7 @@ void VisualMedia::submit(CapturedFrame frame) {
     SetEvent(impl_->wake->h);
 }
 
-std::optional<CapturedFrame> VisualMedia::poll_frame() {
+std::optional<VisualDecodedFrame> VisualMedia::poll_frame() {
     std::lock_guard lock(impl_->state);
     return std::exchange(impl_->output, std::nullopt);
 }

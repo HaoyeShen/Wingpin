@@ -69,7 +69,7 @@ struct UiAnim {
     float banner_t = 0.0f;         // 0 -> 1 toast slide-in/out
     float pulse_phase = 0.0f;      // continuous subtle glow while connected
     int pressed_main_id = 0;
-    float press_main_t = 0.0f;
+    float press_main_t = 0.0f;     // 1 -> 0 over 0.23s (macOS ConsolePressFeedback ripple)
     int pressed_pop_id = 0;
     float press_pop_t = 0.0f;
     int pulse_div = 0;
@@ -161,12 +161,24 @@ struct UiAnim {
 
     float press_offset(int id) const {
         if (!enabled || pressed_main_id != id || press_main_t <= 0.01f) return 0.0f;
-        return 1.25f * press_main_t;
+        return 1.0f * press_main_t;
+    }
+
+    // Exact macOS ConsolePressFeedback: down_t (quick 0.065s tint/border), ripple_prog (0->1 over 0.23s).
+    bool press_feedback(int id, float& down_t, float& ripple_prog) const {
+        if (!enabled || pressed_main_id != id || press_main_t <= 0.005f) {
+            down_t = 0.0f;
+            ripple_prog = 1.0f;
+            return false;
+        }
+        ripple_prog = anim_clamp01(1.0f - press_main_t);
+        down_t = anim_clamp01((press_main_t - 0.35f) / 0.65f);
+        return true;
     }
 
     float pop_press_offset(int id) const {
         if (!enabled || pressed_pop_id != id || press_pop_t <= 0.01f) return 0.0f;
-        return 1.25f * press_pop_t;
+        return 1.0f * press_pop_t;
     }
 
     static bool tick_hover_map(std::unordered_map<int, float>& vals,
@@ -224,12 +236,12 @@ struct UiAnim {
             main_dirty = true;
         }
         if (press_main_t > 0.0f) {
-            press_main_t = std::max(0.0f, press_main_t - dt_s / 0.13f);
+            press_main_t = std::max(0.0f, press_main_t - dt_s / 0.23f);
             if (press_main_t <= 0.0f) pressed_main_id = 0;
             main_dirty = true;
         }
         if (press_pop_t > 0.0f) {
-            press_pop_t = std::max(0.0f, press_pop_t - dt_s / 0.13f);
+            press_pop_t = std::max(0.0f, press_pop_t - dt_s / 0.23f);
             if (press_pop_t <= 0.0f) pressed_pop_id = 0;
             if (popover_open) popover_dirty = true;
         }

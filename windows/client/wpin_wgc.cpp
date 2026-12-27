@@ -309,6 +309,32 @@ struct WgcWindowCapture::Impl {
     EventRegistrationToken arrived_token{};
     bool arrived_registered = false;
     HANDLE frame_event = nullptr;
+    HANDLE stamp_timer = nullptr;
+
+    // Do not access the surface before the compositor timestamp. A pending
+    // frame is eligible only after this read drained the pool to empty.
+    bool await_stamp(int64_t stamp, int64_t now, Clock::time_point deadline) {
+        constexpr int64_t max_lead = 70'000; // 7 ms in QPC-derived 100 ns units
+        if (now <= 0 || stamp <= now || stamp - now > max_lead ||
+            Clock::now() + std::chrono::nanoseconds((stamp - now) * 100) > deadline) return false;
+        if (!stamp_timer) {
+            constexpr DWORD high_resolution = 0x00000002;
+            stamp_timer = CreateWaitableTimerExW(nullptr, nullptr, high_resolution, TIMER_MODIFY_STATE | SYNCHRONIZE);
+        }
+        if (!stamp_timer) return false;
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        if (remaining <= std::chrono::milliseconds::zero()) return false;
+        LARGE_INTEGER due{};
+        due.QuadPart = now - stamp;
+        if (!SetWaitableTimer(stamp_timer, &due, 0, nullptr, nullptr, FALSE)) return false;
+        const auto timeout = std::min(remaining, std::chrono::milliseconds(8));
+        if (WaitForSingleObject(stamp_timer, static_cast<DWORD>(timeout.count())) != WAIT_OBJECT_0) {
+            CancelWaitableTimer(stamp_timer);
+            return false;
+        }
+        return frame_clock() >= stamp && Clock::now() <= deadline;
+    }
+
     HWND target = nullptr;
     DWORD pid = 0;
     SizeInt32 size{};
@@ -339,6 +365,10 @@ struct WgcWindowCapture::Impl {
             std::fflush(stderr);
         }
         arrived_handler.Reset();
+        if (stamp_timer) {
+            CloseHandle(stamp_timer);
+            stamp_timer = nullptr;
+        }
         if (frame_event) {
             CloseHandle(frame_event);
             frame_event = nullptr;
@@ -627,6 +657,10 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
     const auto wait_budget = experiment_mode != WaitExperiment::Mode::disabled ? impl_->wait_experiment.budget
         : (impl_->arrived_registered ? std::chrono::milliseconds(40) : kFrameWait);
     const auto deadline = Clock::now() + wait_budget;
+    // Only the explicit WGC event experiment may wait for an early notification.
+    // Neither the normal PrintWindow path nor its automatic fallback opts in.
+    const bool align = experiment_mode == WaitExperiment::Mode::event && impl_->arrived_registered;
+    bool saw_empty = false;
     int dropped_stale = 0;
     int empty_waits = 0;
     do {
@@ -643,11 +677,16 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
                 impl_->release();
                 return false;
             }
-            if (!frame) break;
+            if (!frame) {
+                saw_empty = true;
+                break;
+            }
             TimeSpan stamp{};
             const auto now = frame_clock();
-            if (FAILED(frame->get_SystemRelativeTime(&stamp)) || stamp.Duration < after_inspection ||
-                stamp.Duration > now) {
+            const bool valid = SUCCEEDED(frame->get_SystemRelativeTime(&stamp)) && stamp.Duration >= after_inspection;
+            const bool early = valid && stamp.Duration > now;
+            if (!valid || (early && (!align || !saw_empty || newest_frame ||
+                                    !impl_->await_stamp(stamp.Duration, now, deadline)))) {
                 ++dropped_stale;
                 close_winrt(frame);
                 continue;
@@ -655,6 +694,7 @@ bool WgcWindowCapture::read(HWND target, const RECT& window_rect, std::vector<ui
             if (newest_frame) close_winrt(newest_frame);
             newest_frame = std::move(frame);
             newest_stamp = stamp;
+            if (early) break;
         }
         if (!newest_frame) {
             ++empty_waits;

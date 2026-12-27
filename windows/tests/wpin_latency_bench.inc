@@ -1,3 +1,8 @@
+static std::atomic_bool double_seen{false};
+static bool test_double_escape() {
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"WPIN_LAB_ESC", value, 2)==1 && value[0]==L'1';
+}
 // Used by the native E2E harness in a separate, single-window latency run.
 constexpr unsigned kLatencySamples = 20;
 constexpr double kLatencyTargetMs = 50;
@@ -108,11 +113,12 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
         const auto diag = session.frame_diagnostics_for_test(frame.sequence);
         if (!diag || diag->timing.jpeg_turbo_applied != expect_turbo ||
             diag->timing.rtc_x264_applied != expect_x264) return false;
-        if (!realtime) return diag->timing.rtc_packet_bytes == 0;
+        if (!realtime || session.direct_visual_for_test())
+            return diag->timing.rtc_packet_bytes == 0 && diag->timing.rtp_received_s == 0;
         return diag->timing.rtc_packet_bytes > 0 && diag->timing.rtp_received_s > 0 &&
                diag->timing.decoded_ready_s >= diag->timing.rtp_received_s;
     };
-    result["route"] = realtime ? "webrtc" : "background";
+    result["route"] = realtime ? (session.direct_visual_for_test() ? "jpeg" : "webrtc") : "background";
     result["expect_turbo"] = expect_turbo;
     result["expect_x264"] = expect_x264;
     const auto initial = latency_observe(session.hub_port(), 0, 400);
@@ -120,7 +126,26 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
     result["initially_visible"] = initially_visible;
     if (!initially_visible) return false;
 
-    write_cmd(fixture.commands, "note_password_on:software-codec");
+    // An observation can arrive with the NEXT frame already being encoded.
+    // Separate the between-frames test from both in-flight races. Do not skip
+    // any newer frame, even one that would normally be superseded.
+    uint32_t edge = 0;
+    const auto change_password = [&](WPARAM mode, bool during_encode = false) {
+        auto completed = std::make_shared<std::atomic<int64_t>>(0);
+        auto apply = [hwnd = fixture.window, completed, mode](uint32_t sequence) {
+            DWORD_PTR applied = 0;
+            const auto ok = SendMessageTimeoutW(hwnd, WM_APP + 201, mode, 0,
+                                   SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &applied) && applied == 1;
+            completed->store(ok ? int64_t(sequence) : -1);
+        };
+        if (realtime) {
+            if (!session.at_frame_edge_for_test(during_encode, apply)) return false;
+        } else apply(session.snapshot(false).last_seq);
+        if (!wait_for(2000, [&] { return completed->load() != 0; }) || completed->load() < 1) return false;
+        edge = static_cast<uint32_t>(completed->load());
+        return true;
+    };
+    if (!change_password(1)) return false;
     const HWND edit = GetDlgItem(fixture.window, note_id);
     const bool password_applied = wait_for(2000, [&] {
         DWORD_PTR value = 0;
@@ -131,7 +156,8 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
     if (!password_applied) return false;
 
     // Start after the latest started frame; any later verified frame must reflect the new password style.
-    auto after = std::max<int64_t>(initial->sequence, session.snapshot(false).last_seq);
+    auto after = std::max<int64_t>(initial->sequence, edge);
+    result["mask_after_seq"] = static_cast<int64_t>(edge);
     unsigned masked = 0;
     const auto cutoff = GetTickCount64() + 2000;
     while (masked < 4 && GetTickCount64() < cutoff) {
@@ -143,6 +169,20 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
             if (!codec_verified || !note_black || !reference_visible) {
                 result["failed_frame_sequence"] = frame->sequence;
                 result["failed_frame_codec_verified"] = codec_verified;
+                const auto failed_state = session.snapshot(false);
+                result["failed_visual_ready"] = failed_state.visual_ready;
+                result["failed_visual_enabled"] = failed_state.visual_enabled;
+                result["failed_privacy_held"] = failed_state.privacy_held;
+                result["failed_latest_capture_seq"] = static_cast<int64_t>(failed_state.last_seq);
+                if (const auto diag = session.frame_diagnostics_for_test(frame->sequence)) {
+                    result["failed_has_diagnostics"] = true;
+                    result["failed_x264"] = diag->timing.rtc_x264_applied;
+                    result["failed_turbo"] = diag->timing.jpeg_turbo_applied;
+                    result["failed_packet_bytes"] = static_cast<int64_t>(diag->timing.rtc_packet_bytes);
+                    result["failed_capture_started_s"] = diag->timing.source_started_s;
+                    result["failed_rtp_s"] = diag->timing.rtp_received_s;
+                    result["failed_decode_s"] = diag->timing.decoded_ready_s;
+                } else result["failed_has_diagnostics"] = false;
                 result["failed_frame_note_black"] = note_black;
                 result["failed_frame_reference_visible"] = reference_visible;
                 break;
@@ -153,7 +193,7 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
     result["masked_frames"] = static_cast<int64_t>(masked);
 
     if (masked != 4) return false;
-    write_cmd(fixture.commands, "note_password_off");
+    if (!change_password(0)) return false;
     const bool password_cleared = wait_for(2000, [&] {
         DWORD_PTR value = 0;
         return edit && SendMessageTimeoutW(edit, EM_GETPASSWORDCHAR, 0, 0,
@@ -161,17 +201,95 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
     });
     result["native_password_cleared"] = password_cleared;
     if (!password_cleared) return false;
-    after = std::max<int64_t>(after, session.snapshot(false).last_seq);
+    after = std::max<int64_t>(after, edge);
     unsigned post_clear_frames = 0;
     const bool restored = wait_for(2000, [&] {
         const auto frame = latency_observe(session.hub_port(), after, 350);
         if (!frame) return false;
         after = frame->sequence;
         ++post_clear_frames;
-        return is_verified_frame(*frame) && black(*frame, *note) == false && black(*frame, *reference) == false;
+        const bool codec_ok = is_verified_frame(*frame);
+        const auto note_black = black(*frame, *note);
+        const auto reference_black = black(*frame, *reference);
+        if (codec_ok && note_black == false && reference_black == false) return true;
+        result["clear_codec_verified"] = codec_ok;
+        result["clear_patch_read"] = note_black.has_value() && reference_black.has_value();
+        result["clear_note_black"] = note_black.value_or(false);
+        result["clear_reference_black"] = reference_black.value_or(false);
+        result["clear_native_password_style"] = (GetWindowLongPtrW(edit, GWL_STYLE) & ES_PASSWORD) != 0;
+        if (const auto diag = session.frame_diagnostics_for_test(frame->sequence)) {
+            result["clear_nv12"] = diag->timing.jpeg_nv12_applied;
+            result["clear_x264"] = diag->timing.rtc_x264_applied;
+            result["clear_turbo"] = diag->timing.jpeg_turbo_applied;
+        }
+        return false;
     });
     result["post_clear_frames_observed"] = static_cast<int64_t>(post_clear_frames);
     result["restored_after_clear"] = restored;
+    if (!restored) {
+        result["clear_visual_enabled"] = session.snapshot(false).visual_enabled;
+        return false;
+    }
+
+    wchar_t race[2]{};
+    if (realtime && GetEnvironmentVariableW(L"WPIN_BENCH_MASK_RACE", race, 2) == 1 &&
+        (race[0] == L'1' || race[0] == L'2')) {
+        const bool after_encode = race[0] == L'2';
+        result["race_after_encode"] = after_encode;
+        if (!session.snapshot(false).visual_ready || !change_password(after_encode ? 1 : 2, after_encode)) return false;
+        const bool revoked = wait_for(2000, [&] {
+            const auto state = session.snapshot(false);
+            return !state.visual_enabled && !state.visual_ready &&
+                   state.visual_note == "隐私保护已暂停实时视觉。";
+        });
+        result["race_visual_revoked"] = revoked;
+        result["race_visual_enabled"] = session.snapshot(false).visual_enabled;
+        result["race_password_style"] = (GetWindowLongPtrW(edit, GWL_STYLE) & ES_PASSWORD) != 0;
+        if (!revoked) return false;
+        if (after_encode) {
+            const auto rejected = session.snapshot(false).rejected_encoded_seq_for_test;
+            result["injected_seq"] = static_cast<int64_t>(edge);
+            result["rejected_seq"] = static_cast<int64_t>(rejected);
+            // observe waits at most 35 ms at the Hub. Retry only empty replies
+            // while privacy is held, never skip a returned image.
+            std::optional<LatencyFrame> first;
+            wait_for(2000, [&] {
+                first = latency_observe(session.hub_port(), edge - 1, 350);
+                return first.has_value();
+            });
+            result["first_recovery_seq"] = first ? first->sequence : int64_t{0};
+            const bool dropped = rejected == edge && first && first->sequence > edge &&
+                                 black(*first, *note) == true && black(*first, *reference) == false;
+            result["stale_encoded_frame_dropped"] = dropped;
+            if (!dropped) return false;
+            if (session.direct_visual_for_test() && ecu::win::environment("WPIN_DIRECT_DIB") != "0") {
+                const auto snap = session.snapshot(true);
+                const auto at = screen_frame_point(bounds,snap,*note);
+                bool safe = at && at->x >= 2 && at->x+2 < snap.width &&
+                    at->y >= 2 && at->y+2 < snap.height && snap.last_seq > edge &&
+                    snap.last_preview_bgra.size()==size_t(snap.width)*snap.height*4;
+                for (int dy=-2; safe && dy<=2; ++dy) for (int dx=-2; safe && dx<=2; ++dx) {
+                    const size_t i = (size_t(at->y+dy)*snap.width+at->x+dx)*4;
+                    safe = !snap.last_preview_bgra[i] && !snap.last_preview_bgra[i+1] && !snap.last_preview_bgra[i+2];
+                }
+                result["recovered_preview_verified"] = safe;
+                if (!safe) return false;
+            }
+        }
+        // A subsequent frame must be a fresh, masked background capture.
+        const auto cutoff_seq = session.snapshot(false).last_seq;
+        std::optional<LatencyFrame> next;
+        wait_for(2000, [&] {
+            next = latency_observe(session.hub_port(), cutoff_seq, 350);
+            return next.has_value();
+        });
+        if (!next) return false;
+        const auto diag = session.frame_diagnostics_for_test(next->sequence);
+        const bool safe = diag && diag->timing.rtc_packet_bytes == 0 &&
+                          black(*next, *note) == true && black(*next, *reference) == false;
+        result["race_background_masked"] = safe;
+        return safe;
+    }
 
     const auto prior_stage = fixture.stage();
     const auto button = fixture.owned_control_center(prior_stage == 0 ? 101 : 104);
@@ -180,7 +298,27 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
     size.height = initial->height;
     const auto at = button ? screen_frame_point(bounds, size, *button) : std::nullopt;
     if (!at) return false;
-    session.emergency_stop("codec_boundary");
+    if(test_double_escape()){
+        // Never send keyboard events unless the exact isolated fixture has focus.
+        DWORD pid=0;
+        GetWindowThreadProcessId(fixture.window,&pid);
+        if(!pid || GetForegroundWindow()!=fixture.window || double_seen.load()) {
+            result["esc_fixture_focused"]=false;return false;
+        }
+        for(int key:{VK_CONTROL,VK_SHIFT,VK_MENU,VK_LWIN,VK_RWIN,VK_ESCAPE})
+            if(GetAsyncKeyState(key)&0x8000)return false;
+        INPUT keys[4]{};
+        for(int i=0;i<4;++i){
+            keys[i].type=INPUT_KEYBOARD;
+            keys[i].ki.wVk=VK_ESCAPE;
+            keys[i].ki.dwFlags=(i%2)?KEYEVENTF_KEYUP:0;
+        }
+        result["esc_fixture_focused"]=true;
+        if(GetForegroundWindow()!=fixture.window||SendInput(4,keys,sizeof(INPUT))!=4)return false;
+        const bool stopped_twice=wait_for(1000,[]{return double_seen.load();});
+        result["double_esc"]=stopped_twice;
+        if(!stopped_twice)return false;
+    }else session.emergency_stop("codec_boundary");
     const auto stopped = session.snapshot(false);
     bool rejected = false;
     if (realtime) {
@@ -189,10 +327,20 @@ bool verify_codec_boundary(ClientSession& session, const ScreenFixture& fixture,
         result["post_stop_detail"] = reason;
     } else {
         const auto action = screen_click(session.hub_port(), *at);
-        rejected = action && screen_click_refused(*action);
-        result["post_stop_detail"] = screen_click_detail(action);
+        const auto* offline = action ? action->get("offline") : nullptr;
+        const bool explicit_offline = offline && offline->is_bool() && offline->as_bool() &&
+            action->as_object().size() == 1 && wait_for(400, [&] { return !session.is_connected(); });
+        result["hub_confirmed_offline"] = explicit_offline;
+        result["explicit_refusal"] = action && screen_click_refused(*action);
+        rejected = explicit_offline || (action && screen_click_refused(*action));
+        result["post_stop_detail"] = explicit_offline ? "hub_offline" : screen_click_detail(action);
     }
     const bool no_new_frame = !latency_observe(session.hub_port(), stopped.last_seq, 400);
+    const auto until = GetTickCount64() + 400;
+    do {
+        if (fixture.stage() != prior_stage || session.snapshot(false).last_seq > stopped.last_seq) return false;
+        Sleep(10);
+    } while (GetTickCount64() < until);
     result["emergency_stop_paused"] = stopped.paused && !stopped.visual_ready;
     result["post_stop_action_blocked"] = rejected && fixture.stage() == prior_stage;
     result["post_stop_no_new_frame"] = no_new_frame;
@@ -243,7 +391,7 @@ bool valid_webrtc_frame_evidence(const FrameDiagnostics& frame, double observed_
            std::is_sorted(timestamps.begin(), timestamps.end());
 }
 
-ecu::json::Value write_latency_frame_stages(const fs::path& out, const std::vector<LatencyFrameStages>& samples) {
+ecu::json::Value write_latency_frame_stages(const fs::path& out, const std::vector<LatencyFrameStages>& samples, bool direct) {
     struct Coverage {
         unsigned verified = 0;
         unsigned with_frame_diagnostics = 0;
@@ -279,7 +427,7 @@ ecu::json::Value write_latency_frame_stages(const fs::path& out, const std::vect
            "rtc_encoder_workers,rtp_send_to_callback_ms,rtp_callback_to_decode_ms,"
            "rtc_encoder_output_probe,pre_guard_outcome,post_guard_outcome,"
            "capture_forced_requested_s,capture_prior_started_s,capture_prior_finished_s,"
-           "capture_prior_periodic,capture_trigger,rtc_x264_applied,jpeg_turbo_applied\n"
+           "capture_prior_periodic,capture_trigger,rtc_x264_applied,jpeg_turbo_applied,jpeg_nv12_applied,dib_shared,dib_allocation,send_privacy_ms,jpeg_payload_bytes\n"
         << std::fixed << std::setprecision(9);
     for (const auto& sample : samples) {
         const CaptureTiming empty{};
@@ -287,10 +435,11 @@ ecu::json::Value write_latency_frame_stages(const fs::path& out, const std::vect
         const auto send_started_s = sample.frame ? sample.frame->frame_send_started_s : 0.0;
         const auto& witness = sample.witness;
         auto& seen = coverage[sample.rtc ? 1 : 0];
+        const bool over_rtc = sample.rtc && !direct;
         ++seen.verified;
         if (sample.frame) ++seen.with_frame_diagnostics;
 
-        csv << (sample.rtc ? "webrtc" : "background") << ',' << sample.attempt << ',' << witness.sequence
+        csv << (sample.rtc ? (direct ? "jpeg" : "webrtc") : "background") << ',' << sample.attempt << ',' << witness.sequence
             << ',' << sample.backend << ',' << (sample.frame ? 1 : 0);
         for (const auto timestamp : {sample.dispatch_s, sample.fixture_clicked_s, sample.ack_received_s,
                                      timing.source_started_s, timing.source_ready_s, timing.rtc_started_s,
@@ -316,16 +465,16 @@ ecu::json::Value write_latency_frame_stages(const fs::path& out, const std::vect
         interval(witness.received_at, witness.validated_at);
         interval(sample.dispatch_s, timing.source_started_s);
         interval(timing.source_started_s, timing.source_ready_s);
-        interval(timing.source_ready_s, timing.rtc_started_s, sample.rtc);
-        interval(timing.rtc_started_s, timing.rtp_send_started_s, sample.rtc);
-        interval(timing.rtp_send_started_s, timing.rtp_received_s, sample.rtc);
-        interval(timing.rtp_received_s, timing.decoded_ready_s, sample.rtc);
-        interval(timing.decoded_ready_s, timing.jpeg_started_s, sample.rtc);
-        const bool jpeg_clock = sample.rtc || valid_stage_timestamp(timing.jpeg_started_s) ||
+        interval(timing.source_ready_s, timing.rtc_started_s, over_rtc);
+        interval(timing.rtc_started_s, timing.rtp_send_started_s, over_rtc);
+        interval(timing.rtp_send_started_s, timing.rtp_received_s, over_rtc);
+        interval(timing.rtp_received_s, timing.decoded_ready_s, over_rtc);
+        interval(timing.decoded_ready_s, timing.jpeg_started_s, over_rtc);
+        const bool jpeg_clock = over_rtc || valid_stage_timestamp(timing.jpeg_started_s) ||
                                valid_stage_timestamp(timing.jpeg_ready_s);
         interval(timing.jpeg_started_s, timing.jpeg_ready_s, jpeg_clock);
         interval(timing.jpeg_ready_s, send_started_s, jpeg_clock);
-        interval(timing.source_ready_s, send_started_s, !sample.rtc);
+        interval(timing.source_ready_s, send_started_s, !over_rtc);
         interval(send_started_s, witness.received_at);
         for (const auto ms : {timing.privacy_ms, timing.capture_ms, timing.jpeg_ms}) {
             csv << ',';
@@ -432,6 +581,9 @@ ecu::json::Value write_latency_frame_stages(const fs::path& out, const std::vect
         if (sample.frame) csv << (timing.rtc_x264_applied ? 1 : 0);
         csv << ',';
         if (sample.frame) csv << (timing.jpeg_turbo_applied ? 1 : 0);
+        csv << ',';
+        if (sample.frame) csv << (timing.jpeg_nv12_applied ? 1 : 0);
+        csv << ',' << timing.dib_shared << ',' << timing.dib_allocation << ',' << timing.send_privacy_ms << ',' << timing.jpeg_payload_bytes;
         csv << '\n';
         if (missing) ++seen.with_missing_intervals;
         if (out_of_order) ++seen.with_out_of_order_intervals;
@@ -454,12 +606,14 @@ ecu::json::Value write_latency_frame_stages(const fs::path& out, const std::vect
         lane["uia_scans"] = static_cast<int64_t>(seen.uia_scans);
         lane["uia_live_fallbacks"] = static_cast<int64_t>(seen.uia_live_fallbacks);
         lane["samples_with_capture_schedule"] = static_cast<int64_t>(seen.with_capture_schedule);
-        report[i == 0 ? "background" : "webrtc"] = std::move(lane);
+        report[i == 0 ? "background" : (direct ? "jpeg" : "webrtc")] = std::move(lane);
     }
     return report;
 }
 
 struct LatencyLane {
+    double cpu_ms = -1, wall_ms = 0, first_ms = -1, first_ack_ms = -1;
+    std::vector<double> gaps;
     unsigned passed = 0;
     unsigned under_50_ms = 0;
     unsigned under_10_ms = 0;
@@ -472,9 +626,12 @@ struct LatencyLane {
 
 LatencyLane benchmark_latency_lane(ClientSession& session, const ScreenFixture& fixture, bool rtc, std::ofstream& csv,
                                    std::vector<LatencyFrameStages>& stages) {
-    const auto route = rtc ? "webrtc" : "background";
+    const auto route = rtc ? (session.direct_visual_for_test() ? "jpeg" : "webrtc") : "background";
     FixtureColorReader validation;
     LatencyLane lane;
+    const auto wall_start = now_s();
+    const auto cpu_start = session.combined_cpu_ms_for_test();
+    double prior = 0;
     for (unsigned i = 1; i <= kLatencySamples; ++i) {
         const auto before = latency_observe(session.hub_port());
         const auto prior_stage = fixture.stage();
@@ -482,7 +639,7 @@ LatencyLane benchmark_latency_lane(ClientSession& session, const ScreenFixture& 
         // Both lanes send background input to the exact bound fixture HWND.
         // Its controls remain valid even if an unrelated window covers them on the desktop.
         const auto screen_button = fixture.owned_control_center(prior_stage == 0 ? 101 : 104);
-        POINT patch{380, 272};  // Solid fixture background, clear of controls and the animation bar.
+        POINT patch{380, 224};  // Solid fixture background, clear of controls and the animation bar.
         if (!before || (prior_stage != 0 && prior_stage != 1) || !screen_button ||
             !GetWindowRect(fixture.window, &bounds) || !ClientToScreen(fixture.window, &patch)) {
             csv << route << ',' << i << ",invalid_initial_state,,,,,,,,\n";
@@ -552,7 +709,14 @@ LatencyLane benchmark_latency_lane(ClientSession& session, const ScreenFixture& 
             const auto seq = static_cast<uint64_t>(changed.sequence);
             auto diagnostics = session.frame_diagnostics_for_test(seq);
             auto backend = diagnostics && !diagnostics->capture_backend.empty() ? diagnostics->capture_backend : "unknown";
-            if (rtc && (!diagnostics || !valid_webrtc_frame_evidence(*diagnostics, changed.received_at)))
+            if (rtc && session.direct_visual_for_test() &&
+                (!diagnostics || diagnostics->timing.rtc_packet_bytes || diagnostics->timing.rtp_received_s ||
+                 diagnostics->timing.rtc_started_s || diagnostics->timing.decoded_ready_s ||
+                 !diagnostics->timing.jpeg_turbo_applied || diagnostics->timing.source_ready_s <= 0 ||
+                 diagnostics->frame_send_started_s < diagnostics->timing.source_ready_s ||
+                 changed.received_at < diagnostics->frame_send_started_s))
+                status = "invalid_jpeg_direct_evidence";
+            else if (rtc && !session.direct_visual_for_test() && (!diagnostics || !valid_webrtc_frame_evidence(*diagnostics, changed.received_at)))
                 status = "invalid_webrtc_frame_evidence";
             else ++lane.capture_backend_counts[backend];
             stages.push_back({rtc, i, changed, started, fixture_clicked_at, receipt_at, std::move(backend),
@@ -562,6 +726,9 @@ LatencyLane benchmark_latency_lane(ClientSession& session, const ScreenFixture& 
             << ',' << changed.sequence << ',' << action_ms << ',' << visible_ms << ',' << validation_ms << ','
             << (fixture_verified ? 1 : 0) << '\n';
         if (status == "passed") {
+            if (i == 1) { lane.first_ms = visible_ms; lane.first_ack_ms = action_ms; }
+            if (prior) lane.gaps.push_back((started - prior) * 1000);
+            prior = started;
             ++lane.passed;
             lane.under_50_ms += visible_ms < kLatencyTargetMs;
             lane.under_10_ms += visible_ms >= 0 && visible_ms < kLatencyTarget10Ms;
@@ -575,6 +742,9 @@ LatencyLane benchmark_latency_lane(ClientSession& session, const ScreenFixture& 
             }
         }
     }
+    lane.wall_ms = (now_s() - wall_start) * 1000;
+    const auto end = session.combined_cpu_ms_for_test();
+    if (cpu_start >= 0 && end >= cpu_start) lane.cpu_ms = end - cpu_start;
     return lane;
 }
 
@@ -582,6 +752,13 @@ ecu::json::Value latency_summary(const LatencyLane& lane) {
     auto result = ecu::json::Value::object();
     result["attempts"] = static_cast<int64_t>(kLatencySamples);
     result["passed"] = static_cast<int64_t>(lane.passed);
+    result["cpu_ms"] = lane.cpu_ms;
+    result["wall_ms"] = lane.wall_ms;
+    result["first_ms"] = lane.first_ms;
+    result["first_ack_ms"] = lane.first_ack_ms;
+    auto gaps = ecu::json::Value::array();
+    for (double ms : lane.gaps) gaps.as_array().emplace_back(ms);
+    result["dispatch_gaps_ms"] = std::move(gaps);
     result["under_50_ms"] = static_cast<int64_t>(lane.under_50_ms);
     result["under_10_ms"] = static_cast<int64_t>(lane.under_10_ms);
     result["under_20_ms"] = static_cast<int64_t>(lane.under_20_ms);
@@ -632,8 +809,12 @@ int latency_benchmark(const fs::path& out, bool low_latency_window, int required
     }
     std::vector<LatencyFrameStages> frame_stages;
     frame_stages.reserve(kLatencySamples * 2);
+    ClientSession session;
+    const bool direct = session.direct_visual_for_test();
+    const std::string lane = direct ? "jpeg" : "webrtc";
+    report["visual_transport"] = lane;
     const auto finish = [&](int code, std::string_view phase) {
-        report["frame_stage_diagnostics"] = write_latency_frame_stages(out, frame_stages);
+        report["frame_stage_diagnostics"] = write_latency_frame_stages(out, frame_stages, direct);
         report["ok"] = code == 0;
         report["exit_code"] = code;
         report["phase"] = std::string(phase);
@@ -661,7 +842,12 @@ int latency_benchmark(const fs::path& out, bool low_latency_window, int required
     csv << "route,attempt,status,initial_state,target_state,initial_seq,changed_seq,action_receipt_ms,"
            "e2e_ms,validation_ms,fixture_state_verified\n" << std::fixed << std::setprecision(3);
 
-    ClientSession session;
+    if(test_double_escape()){
+        double_seen.store(false);
+        session.on_emergency_stop=[](const char* why){
+            if(why&&std::string_view(why)=="double_esc")double_seen.store(true);
+        };
+    }
     SessionConfig config;
     config.mode = "background";
     config.max_edge = 1280;
@@ -755,18 +941,18 @@ int latency_benchmark(const fs::path& out, bool low_latency_window, int required
         return frame.visual_ready && frame.visual_verified_frames;
     })) {
         const auto state = session.snapshot(false);
-        report["webrtc_startup_detail"] = reason.empty() ? state.visual_note : reason;
-        return finish(2, "webrtc_startup");
+        report[lane + "_startup_detail"] = reason.empty() ? state.visual_note : reason;
+        return finish(2, lane + "_startup");
     }
-    report["webrtc_first_verified_frame_ms"] = (now_s() - starting_rtc) * 1000;
+    report[lane + "_first_verified_frame_ms"] = (now_s() - starting_rtc) * 1000;
     const auto webrtc_capture = session.snapshot(false);
-    report["webrtc_capture_backend"] = webrtc_capture.capture_backend;
+    report[lane + "_capture_backend"] = webrtc_capture.capture_backend;
     if (require_legacy_backend && !is_legacy_low_latency_capture(webrtc_capture))
-        return finish(1, "webrtc_low_latency_backend");
+        return finish(1, lane + "_low_latency_backend");
     const auto webrtc = benchmark_latency_lane(session, fixture, true, csv, frame_stages);
-    report["webrtc"] = latency_summary(webrtc);
-    if ((route == L"webrtc" || test_flag(L"WPIN_BENCH_CHECK_X264_BOUNDARY")) &&
-        !codec_boundary(true)) return finish(1, "webrtc_codec_boundary");
+    report[lane] = latency_summary(webrtc);
+    if ((route == L"visual" || (direct ? route == L"jpeg" : route == L"webrtc") || test_flag(L"WPIN_BENCH_CHECK_X264_BOUNDARY")) &&
+        !codec_boundary(true)) return finish(1, lane + "_codec_boundary");
     session.stop();
     csv.close();
     if (!csv) return finish(2, "sample_output");

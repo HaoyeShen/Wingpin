@@ -1,25 +1,24 @@
-// Settings surfaces and the home layout follow WingpinDashboard.swift.
+// Exact macOS SettingsPalette & SettingsSurface (SettingsSurface.swift)
 ThemePalette dashboard_palette(bool dark) {
     ThemePalette p{};
     p.dark = dark;
-    p.bgTop = p.bgBottom = Color::hex(dark ? 0x0B1120 : 0xF4F7FB);
-    // Input fields and recessed wells sit cleanly inside elevated cards.
-    p.glassFill = Color::hex(dark ? 0x0E1626 : 0xF8FAFC);
-    p.glassFillHover = Color::hex(dark ? 0x1E293B : 0xF1F5F9);
-    p.glassBorderTop = Color::hex(dark ? 0xFFFFFF : 0x0F172A, dark ? 0.16f : 0.10f);
-    p.glassBorderBottom = Color::hex(dark ? 0xFFFFFF : 0x0F172A, dark ? 0.08f : 0.06f);
-    p.cardFill = Color::hex(dark ? 0x151E32 : 0xFFFFFF);
-    p.cardBorder = Color::hex(dark ? 0xFFFFFF : 0x0F172A, dark ? 0.10f : 0.08f);
-    p.accentPrimary = Color::hex(dark ? 0x60A5FA : 0x2563EB);
-    p.accentSecondary = Color::hex(dark ? 0x3B82F6 : 0x1D4ED8);
-    p.accentGlow = Color::hex(dark ? 0x3B82F6 : 0x2563EB, dark ? 0.18f : 0.10f);
-    p.textPrimary = Color::hex(dark ? 0xF8FAFC : 0x0F172A);
-    p.textSecondary = Color::hex(dark ? 0xCBD5E1 : 0x475569);
-    p.textMuted = Color::hex(dark ? 0x94A3B8 : 0x64748B);
-    p.success = Color::hex(dark ? 0x34D399 : 0x059669);
-    p.warning = Color::hex(dark ? 0xFBBF24 : 0xD97706);
-    p.danger = Color::hex(dark ? 0xFB7185 : 0xE11D48);
-    p.shadow = Color::hex(dark ? 0x000000 : 0x0F172A, dark ? 0.32f : 0.06f);
+    p.bgTop = p.bgBottom = Color::hex(dark ? 0x10162B : 0xE8F4FF);
+    p.glassFill = Color::hex(dark ? 0x0C1D38 : 0xFFFFFF, dark ? 0.48f : 0.66f);
+    p.glassFillHover = dark ? Color::rgba(1, 1, 1, 0.24f) : Color::rgba(1, 1, 1, 0.90f);
+    p.glassBorderTop = Color::rgba(1, 1, 1, dark ? 0.48f : 0.95f);
+    p.glassBorderBottom = Color::hex(dark ? 0xFFFFFF : 0x234990, dark ? 0.16f : 0.14f);
+    p.cardFill = dark ? Color::rgba(1, 1, 1, 0.13f) : Color::rgba(1, 1, 1, 0.64f);
+    p.cardBorder = Color::rgba(1, 1, 1, dark ? 0.28f : 0.80f);
+    p.accentPrimary = Color::hex(dark ? 0x93DFFF : 0x07549A);
+    p.accentSecondary = Color::hex(dark ? 0x86EDFF : 0x0F66C1);
+    p.accentGlow = Color::hex(dark ? 0x88D9FF : 0x2163B3, 0.14f);
+    p.textPrimary = Color::hex(dark ? 0xF2F8FF : 0x132E4A);
+    p.textSecondary = Color::hex(dark ? 0xD6E8FC : 0x334F6C);
+    p.textMuted = Color::hex(dark ? 0xA8C1DC : 0x526B82);
+    p.success = Color::hex(dark ? 0x68E8E1 : 0x057886);
+    p.warning = Color::hex(dark ? 0xFFDA94 : 0x814008);
+    p.danger = Color::hex(dark ? 0xFF9EB2 : 0xAF2643);
+    p.shadow = Color::hex(dark ? 0x000000 : 0x234990, dark ? 0.22f : 0.13f);
     return p;
 }
 
@@ -123,11 +122,16 @@ void dashboard_brand(CommandList& cl, const ThemePalette& p, float center) {
 void dashboard_toolbar(CommandList& cl, AppState& s, const ThemePalette& p, Rect r, int hit) {
     const bool hover = r.contains(s.hover.x, s.hover.y);
     const float ht = s.anim.hover_value(hit, hover);
-    const float po = s.anim.press_offset(hit);
-    if (po != 0.0f) r.y += po;
-    cl.shadow(r, r.h * 0.5f, 4.0f + ht * 3.0f, p.shadow, 1.5f + ht * 0.5f);
-    cl.rect(r, r.h * 0.5f, wpin::app::color_lerp(p.cardFill, p.glassFillHover, ht), 1.0f + ht * 0.25f,
-            wpin::app::color_lerp(p.cardBorder, p.accentPrimary, ht));
+    float down_t = 0.0f, ripple_p = 1.0f;
+    if (s.anim.press_feedback(hit, down_t, ripple_p) && down_t > 0.01f) r.y += 0.8f * down_t;
+    const float rad = r.h * 0.5f;
+    cl.shadow(r, rad, 2.5f + ht * 1.5f, p.shadow, 1.0f);
+    const Color top = Color::rgba(1, 1, 1, p.dark ? 0.16f : 0.79f);
+    const Color bot = Color::rgba(1, 1, 1, p.dark ? 0.06f : 0.41f);
+    cl.gradient_rect(r, rad, top, bot, 0.8f,
+                     wpin::app::color_lerp(Color::rgba(1, 1, 1, p.dark ? 0.28f : 0.70f), p.accentSecondary, ht));
+    if (ht > 0.01f) cl.rect(r, rad, Color::rgba(p.accentSecondary.r, p.accentSecondary.g, p.accentSecondary.b, 0.09f * ht));
+    draw_press_feedback(cl, s, r, rad, hit, p.accentSecondary);
     add_hit(s, r, hit);
 }
 
@@ -152,16 +156,28 @@ void draw_dashboard_chrome(AppState& s, CommandList& cl, const ThemePalette& p,
         return;
     }
 
-    // Visible floating console entry button on the left of the Home header.
+    // Floating console entry button styled with macOS SettingsGlass pill + ConsolePressFeedback.
     const Rect console_btn_hit{16, 12, 84, 28};
     const float console_ht = s.anim.hover_value(905, console_btn_hit.contains(s.hover.x, s.hover.y));
-    const Rect console_btn{16, 12 + s.anim.press_offset(905), 84, 28};
-    cl.shadow(console_btn, 14, 4.0f + console_ht * 3.0f, p.shadow, 1.5f + console_ht * 0.5f);
-    cl.rect(console_btn, 14, wpin::app::color_lerp(p.cardFill, p.glassFillHover, console_ht), 1.0f,
-            wpin::app::color_lerp(p.cardBorder, p.accentPrimary, s.popover_open ? 1.0f : console_ht));
-    cl.text({console_btn.x + 8, console_btn.y, 20, console_btn.h}, ">_", 12, p.accentPrimary, 700, 1);
+    float c_down = 0.0f, c_rip = 1.0f;
+    s.anim.press_feedback(905, c_down, c_rip);
+    const Rect console_btn{16, 12 + c_down * 0.8f, 84, 28};
+    cl.shadow(console_btn, 14, 2.5f + console_ht * 1.5f, p.shadow, 1.0f);
+    cl.gradient_rect(console_btn, 14,
+                     Color::rgba(1, 1, 1, p.dark ? 0.18f : 0.82f),
+                     Color::rgba(1, 1, 1, p.dark ? 0.07f : 0.44f),
+                     0.9f, wpin::app::color_lerp(p.cardBorder, p.accentSecondary, s.popover_open ? 1.0f : console_ht));
+    if (console_ht > 0.01f) {
+        cl.rect(console_btn, 14, Color::rgba(p.accentSecondary.r, p.accentSecondary.g, p.accentSecondary.b, 0.08f * console_ht));
+    }
+    const float tx = console_btn.x + 11.0f;
+    const float ty = console_btn.y + 8.5f;
+    cl.line({tx, ty}, {tx + 4.5f, ty + 4.2f}, 1.55f, p.accentPrimary);
+    cl.line({tx + 4.5f, ty + 4.2f}, {tx, ty + 8.4f}, 1.55f, p.accentPrimary);
+    cl.line({tx + 6.5f, ty + 8.6f}, {tx + 12.0f, ty + 8.6f}, 1.55f, p.accentPrimary);
     cl.text({console_btn.x + 28, console_btn.y, console_btn.w - 34, console_btn.h},
             tr(s.lang, "控制台", "Console"), 12, p.textPrimary, 600, 0);
+    draw_press_feedback(cl, s, console_btn, 14, 905, p.accentSecondary);
     add_hit(s, console_btn_hit, 905);
 
     if (s.status_banner.empty()) {
@@ -176,19 +192,26 @@ void draw_dashboard_chrome(AppState& s, CommandList& cl, const ThemePalette& p,
                        : s.recording ? tr(s.lang, "录制中", "Recording")
                        : snap.connected ? tr(s.lang, "已连接", "Connected")
                        : tr(s.lang, "待连接", "Ready");
-    const Color status_color = held ? p.warning : s.recording ? p.danger
-                                    : snap.connected ? p.success : ink;
+    const Color status_color = held ? p.warning
+                             : s.recording ? p.danger
+                             : snap.connected ? Color::hex(p.dark ? 0xA4FFE6 : 0x1A6158)
+                             : ink;
     const Color status_dot = held ? Color::hex(p.dark ? 0xFFC46E : 0xC45D08)
-                          : snap.connected || s.recording ? status_color
+                          : s.recording ? Color::hex(p.dark ? 0xFF94AC : 0xC52C4B)
+                          : snap.connected ? Color::hex(p.dark ? 0x5BE5D0 : 0x00A586)
                           : Color::hex(p.dark ? 0xC4D9EF : 0x637C96);
+    const Color status_fill = held ? Color::hex(p.dark ? 0xFFBC64 : 0xFFF1DD, p.dark ? 0.14f : 0.70f)
+                            : s.recording ? Color::hex(p.dark ? 0xFF7D9E : 0xFFE8EE, p.dark ? 0.14f : 0.70f)
+                            : snap.connected ? Color::hex(p.dark ? 0x7FFFF0 : 0xE2FAF5, p.dark ? 0.14f : 0.70f)
+                            : Color::rgba(1, 1, 1, p.dark ? 0.12f : 0.70f);
     const float status_w = s.lang == Lang::Zh ? (snap.privacy_held ? 74.0f : 63.0f) : 90.0f;
     const float status_x = w - 16 - status_w;
     const Rect status_rect{status_x, 13.5f, status_w, 25};
     const int status_hit = snap.connected && !held ? 905 : dashboard_tab_hit(Tab::Permissions);
     const float status_ht = s.anim.hover_value(status_hit, status_rect.contains(s.hover.x, s.hover.y));
-    cl.shadow(status_rect, 12.5f, 3.0f + status_ht * 2.5f, p.shadow, 1.0f);
-    cl.rect(status_rect, 12.5f, p.cardFill, 1.0f,
-            wpin::app::color_lerp(p.cardBorder, p.accentPrimary, status_ht));
+    cl.shadow(status_rect, 12.5f, 2.5f + status_ht * 1.5f, Color::hex(0x092853, p.dark ? 0.21f : 0.09f), 1.0f);
+    cl.rect(status_rect, 12.5f, status_fill, 0.9f,
+            wpin::app::color_lerp(Color::rgba(1, 1, 1, p.dark ? 0.62f : 0.95f), p.accentSecondary, status_ht));
     if (s.anim.enabled && ((snap.connected && !held) || s.recording)) {
         const float pulse = 0.5f + 0.5f * std::sin(s.anim.pulse_phase);
         cl.circle(status_x + 11, 26, 3.5f + pulse * 3.8f,
@@ -223,20 +246,37 @@ void draw_dashboard_chrome(AppState& s, CommandList& cl, const ThemePalette& p,
     }
 }
 
+// Exact macOS SettingsGlass (SettingsSurface.swift): 17px continuous radius,
+// diagonal translucent white gradient, crisp inner highlight rim, hover focus border + ripple.
 void dashboard_tile(CommandList& cl, AppState& s, const ThemePalette& p, Rect r, int hit = 0) {
     const bool hover = hit && r.contains(s.hover.x, s.hover.y);
     const float ht = hit ? s.anim.hover_value(hit, hover) : 0.0f;
-    const Rect lifted{r.x, r.y - ht * 1.5f + (hit ? s.anim.press_offset(hit) * 0.8f : 0.0f), r.w, r.h};
-    cl.shadow(lifted, 16, 6.0f + ht * 5.0f, p.shadow, 2.0f + ht * 1.5f);
-    const Color hover_fill = p.dark ? Color::hex(0x1A2540) : Color::hex(0xFFFFFF);
-    const auto fill = wpin::app::color_lerp(p.cardFill, hover_fill, ht);
-    cl.rect(lifted, 16, fill, 1.0f + ht * 0.4f, wpin::app::color_lerp(p.cardBorder, p.accentPrimary, ht));
-    if (hit) add_hit(s, r, hit);
+    float down_t = 0.0f, ripple_p = 1.0f;
+    if (hit) s.anim.press_feedback(hit, down_t, ripple_p);
+    const float rad = 17.0f;
+    const Rect lifted{r.x, r.y - ht * 1.0f + down_t * 1.0f, r.w, r.h};
+    if (down_t < 0.5f) {
+        cl.shadow(lifted, rad, 4.0f + ht * 4.0f, p.shadow, 2.0f + ht * 2.0f);
+    }
+    const Color g_top = Color::rgba(1, 1, 1, p.dark ? 0.21f : 0.84f);
+    const Color g_bot = Color::rgba(1, 1, 1, p.dark ? 0.06f : 0.40f);
+    const Color rim = wpin::app::color_lerp(
+        Color::rgba(1, 1, 1, p.dark ? 0.36f : 0.88f), p.accentSecondary, ht);
+    cl.gradient_rect(lifted, rad, g_top, g_bot, ht > 0.05f ? 1.4f : 1.0f, rim);
+    if (ht > 0.01f) {
+        cl.rect(lifted, rad, Color::rgba(p.accentSecondary.r, p.accentSecondary.g, p.accentSecondary.b, 0.08f * ht));
+    }
+    cl.line({lifted.x + rad, lifted.y + 1.3f}, {lifted.x + lifted.w - rad, lifted.y + 1.3f}, 1.0f,
+            Color::rgba(1, 1, 1, p.dark ? 0.16f : 0.43f));
+    if (hit) {
+        draw_press_feedback(cl, s, lifted, rad, hit, p.accentSecondary);
+        add_hit(s, r, hit);
+    }
 }
 
 void dashboard_chip(CommandList& cl, const ThemePalette& p, Rect r, const char* value, Color text_color) {
     cl.rect(r, 8, p.accentGlow);
-    cl.text(r, value, 13, text_color, 600, 1);
+    cl.text(r, value, 13.0f, text_color, 600, 1);
 }
 
 void dashboard_window_icon(CommandList& cl, float x, float y, float size, Color ink, float stroke) {
@@ -293,7 +333,12 @@ void draw_dashboard(AppState& s, CommandList& cl, const ThemePalette& p,
 
     const Rect image{scope.x + 16, scope.y + 44, scope.w - 32, scope.h - 108};
     if (preview) {
-        cl.rect(image, 11, Color::hex(0, 0.40f), 1, Color::hex(0xFFFFFF, 0.30f));
+        const float glow_p = s.anim.enabled ? (0.5f + 0.5f * std::sin(s.anim.pulse_phase)) : 0.4f;
+        const Rect halo{image.x - 1.5f, image.y - 1.5f, image.w + 3.0f, image.h + 3.0f};
+        cl.rect(halo, 12.5f, Color::hex(0, 0.0f), 1.5f,
+                Color::rgba(p.accentPrimary.r, p.accentPrimary.g, p.accentPrimary.b, 0.16f + 0.22f * glow_p));
+        cl.rect(image, 11, Color::hex(0, 0.40f), 1,
+                wpin::app::color_lerp(Color::hex(0xFFFFFF, 0.28f), p.accentPrimary, 0.25f + 0.35f * glow_p));
         const float scale = std::min(image.w / snap.width, image.h / snap.height);
         const float width = snap.width * scale;
         const float height = snap.height * scale;
@@ -308,7 +353,7 @@ void draw_dashboard(AppState& s, CommandList& cl, const ThemePalette& p,
         dashboard_window_icon(cl, image.x + 1, image.y + (image.h - 16.5f) * 0.5f, 22, p.accentPrimary, 1.7f);
         const char* hold = tr(lang, "隐私暂停", "Privacy Hold");
         cl.text({image.x + 32, image.y, image.w - 32, image.h}, snap.privacy_held ? hold : target,
-                lang == Lang::Zh ? 24.0f : 22.0f, p.textPrimary, 700);
+                lang == Lang::Zh ? 24.0f : 22.0f, p.textPrimary, 700, 0, false, true);
     }
 
     const bool can_stop = snap.connected && !snap.paused && !snap.privacy_held;
@@ -323,11 +368,15 @@ void draw_dashboard(AppState& s, CommandList& cl, const ThemePalette& p,
                                         : tr(lang, "选择共享应用", "Choose an app");
     const Rect primary_hit{scope.x + 16, scope.y + scope.h - 52, scope.w - 32, 36};
     const float p_ht = s.anim.hover_value(action, primary_hit.contains(s.hover.x, s.hover.y));
-    const Rect primary{primary_hit.x, primary_hit.y + s.anim.press_offset(action), primary_hit.w, primary_hit.h};
-    cl.shadow(primary, 10, 6.0f + p_ht * 3.0f, Color::hex(0x2563EB, (p.dark ? 0.28f : 0.20f) + p_ht * 0.12f), 2.5f);
+    float p_down = 0.0f, p_rip = 1.0f;
+    s.anim.press_feedback(action, p_down, p_rip);
+    Rect primary{primary_hit.x, primary_hit.y + p_down * 0.8f, primary_hit.w, primary_hit.h};
+    if (p_down > 0.01f) primary = primary.inset(p_down * 1.2f, p_down * 0.6f);
+    cl.shadow(primary, 10, 3.0f + p_ht * 2.0f, Color::hex(0x0B365A, p.dark ? 0.22f : 0.14f), 1.0f);
     cl.gradient_rect(primary, 10,
-                     wpin::app::color_lerp(Color::hex(0x2563EB), Color::hex(0x3B82F6), p_ht),
-                     wpin::app::color_lerp(Color::hex(0x1D4ED8), Color::hex(0x2563EB), p_ht));
+                     wpin::app::color_lerp(Color::hex(0x1072D8), Color::hex(0x137CE4), p_ht),
+                     Color::hex(0x095CB6), 0.8f,
+                     Color::rgba(1, 1, 1, p_ht > 0.05f ? 0.45f : 0.26f));
     constexpr auto white = Color::hex(0xFFFFFF);
     const float action_w = s.main_surf.measure_text(action_label, 14, 600).width;
     const float icon_x = primary.x + (primary.w - action_w - 20) * 0.5f;
@@ -339,7 +388,8 @@ void draw_dashboard(AppState& s, CommandList& cl, const ThemePalette& p,
     }
     cl.text({icon_x + 20, primary.y, primary.x + primary.w - icon_x - 26, primary.h},
             action_label, 14, white, 600);
-    add_hit(s, primary, action);
+    draw_press_feedback(cl, s, primary, 10, action, white);
+    add_hit(s, primary_hit, action);
 
     dashboard_tile(cl, s, p, connections, dashboard_tab_hit(Tab::Clients));
     heading(connections, Tab::Clients);
@@ -365,10 +415,24 @@ void draw_dashboard(AppState& s, CommandList& cl, const ThemePalette& p,
     dashboard_chip(cl, p, {connections.x + 16, chip_y, 47, 24}, "MCP", p.textPrimary);
     const float dash_end = summary_x - (first ? 23 : 9);
     const Color dash = Color::rgba(p.accentPrimary.r, p.accentPrimary.g, p.accentPrimary.b, 0.42f);
-    for (float x = connections.x + 72; x + 3 <= dash_end; x += 6) {
+    const float dash_start = connections.x + 72;
+    for (float x = dash_start; x + 3 <= dash_end; x += 6) {
         cl.line({x, chip_y + 12}, {x + 3, chip_y + 12}, 1.2f, dash);
     }
-    if (first) cl.circle(summary_x - 13, chip_y + 12, 4, p.success);
+    if (first && s.anim.enabled && dash_end > dash_start + 8.0f) {
+        const float travel = std::fmod(s.anim.pulse_phase / 6.2831853f, 1.0f);
+        const float px = dash_start + (dash_end - dash_start) * travel;
+        cl.circle(px, chip_y + 12, 4.0f, Color::rgba(p.success.r, p.success.g, p.success.b, 0.22f));
+        cl.circle(px, chip_y + 12, 2.0f, p.success);
+    }
+    if (first) {
+        if (s.anim.enabled) {
+            const float cp = 0.5f + 0.5f * std::sin(s.anim.pulse_phase);
+            cl.circle(summary_x - 13, chip_y + 12, 4.5f + cp * 3.0f,
+                      Color::rgba(p.success.r, p.success.g, p.success.b, 0.24f * (1.0f - cp * 0.6f)));
+        }
+        cl.circle(summary_x - 13, chip_y + 12, 4, p.success);
+    }
     cl.text({summary_x, chip_y, summary_w, 24}, summary, 15, p.textPrimary, 500);
 
     dashboard_tile(cl, s, p, permissions, dashboard_tab_hit(Tab::Permissions));
@@ -408,14 +472,17 @@ void draw_dashboard(AppState& s, CommandList& cl, const ThemePalette& p,
     const std::string model_label = !local_provider ? std::string(tr(lang, "由客户端选择", "Client managed"))
         : !s.model_name.empty() ? s.model_name
                                 : std::string(tr(lang, "默认模型", "Default model"));
-    cl.text({model.x + 16, model_y, model.w - 32, 19}, provider, 13, p.textSecondary, 500);
-    cl.text({model.x + 16, model_y + 20, model.w - 32, 21}, model_label, 15, p.textPrimary, 600, 0, false, true);
+    cl.text({model.x + 16, model_y, model.w - 50, 19}, provider, 12.5f, p.accentPrimary, 600);
+    cl.text({model.x + 16, model_y + 20, model.w - 50, 21}, model_label, 15, p.textPrimary, 650, 0, false, true);
+    cl.text({model.x + model.w - 30, model_y + 14, 16, 22}, "›", 16, p.textMuted, 600, 1);
 
     dashboard_tile(cl, s, p, history, dashboard_tab_hit(Tab::History));
     cl.text({history.x + 16, history.y + 25, 177, 26}, dashboard_title(lang, Tab::History), 18, p.textPrimary, 600);
     const std::string today = lang == Lang::Zh ? "今日 " + std::to_string(s.history_daily[6]) + " 次"
                                                : "Today: " + std::to_string(s.history_daily[6]);
     cl.text({history.x + 16, history.y + 54, 177, 24}, today, 14, p.textSecondary);
+    cl.line({history.x + history.w - 124, history.y + 73.0f}, {history.x + history.w - 16, history.y + 73.0f}, 1.0f,
+            p.dark ? Color::rgba(1.0f, 1.0f, 1.0f, 0.09f) : Color::rgba(0.06f, 0.09f, 0.16f, 0.08f));
     const int peak = std::max(1, *std::max_element(s.history_daily.begin(), s.history_daily.end()));
     for (size_t i = 0; i < s.history_daily.size(); ++i) {
         const int day = s.history_daily[i];
@@ -426,8 +493,13 @@ void draw_dashboard(AppState& s, CommandList& cl, const ThemePalette& p,
         const float bar_h = std::max(2.0f, raw_h * stagger);
         const Color fill = day == 0 ? p.cardBorder : i == 6 ? p.accentPrimary
             : Color::rgba(p.accentPrimary.r, p.accentPrimary.g, p.accentPrimary.b, 0.32f);
-        cl.rect({history.x + history.w - 122 + 16.0f * i, history.y + 72 - bar_h, 10, bar_h},
-                std::min(3.8f, bar_h * 0.5f), fill);
+        const Rect bar_r{history.x + history.w - 122 + 16.0f * i, history.y + 72 - bar_h, 10, bar_h};
+        if (i == 6 && day > 0 && s.anim.enabled) {
+            const float bp = 0.5f + 0.5f * std::sin(s.anim.pulse_phase);
+            cl.shadow(bar_r, std::min(3.8f, bar_h * 0.5f), 4.0f + bp * 3.0f,
+                      Color::rgba(p.accentPrimary.r, p.accentPrimary.g, p.accentPrimary.b, 0.25f + bp * 0.15f), 1.0f);
+        }
+        cl.rect(bar_r, std::min(3.8f, bar_h * 0.5f), fill);
     }
 
     dashboard_tile(cl, s, p, controls, dashboard_tab_hit(Tab::Experience));

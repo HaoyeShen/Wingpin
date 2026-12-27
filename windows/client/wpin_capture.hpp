@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 
 #include <cstdint>
 #include <functional>
@@ -66,6 +67,11 @@ struct CaptureScheduleTrace {
 };
 
 struct CaptureTiming {
+    double send_privacy_ms = 0;
+    size_t jpeg_payload_bytes = 0;
+    bool dib_shared = false;
+    int dib_allocation = 0;
+    int lab_density = 0;  // 0 off, 1 initial, 2 recycled, 3 copy fallback.
     double privacy_ms = 0.0;
     double capture_ms = 0.0;
     double jpeg_ms = 0.0;
@@ -73,6 +79,7 @@ struct CaptureTiming {
     bool prefer_software_codecs = false;
     bool rtc_x264_applied = false;
     bool jpeg_turbo_applied = false;
+    bool jpeg_nv12_applied = false;
 
     // Local, opt-in steady-clock timestamps for frames verified by the latency harness.
     double source_started_s = 0.0;
@@ -103,6 +110,9 @@ struct CaptureTiming {
 };
 
 struct CapturedFrame {
+    // Non-null only for an explicitly leased, unscaled single-window DIB.
+    // Immutable width * height * 4 bytes. The last reader returns it to the pool.
+    std::shared_ptr<const uint8_t> dib_bgra;
     uint32_t seq = 0;
     int width = 0;
     int height = 0;
@@ -110,7 +120,10 @@ struct CapturedFrame {
     double dpi_scale = 1.0;
     double captured_s = 0.0;
     bool changed = true;
+    bool live_sparse = false;
     int changed_rect[4] = {0, 0, 0, 0};
+    // Retain original, unscaled coordinates for an exact post-encode recheck.
+    std::optional<std::vector<MaskRect>> source_masks;
     std::vector<MaskRect> password_masks; // Scaled frame coordinates, before any codec.
     std::vector<DisplayWindowIdentity> visible_windows; // Local input gate for display capture.
     bool password_masked = false;
@@ -149,13 +162,16 @@ public:
 
     void set_target(HWND hwnd, bool low_latency_window = false);
     void release_capture_resources();
-    void set_max_edge(int px);          // 0 = native, 1280 = 720p, 1920 = 1080p, 3840 = 4K
+    void set_max_edge(int px);
+    void set_live_density(bool enabled);          // 0 = native, 1280 = 720p, 1920 = 1080p, 3840 = 4K
     void set_jpeg_quality(float q);     // 0.3 .. 0.95
     void set_mask_provider(std::function<bool(HWND, std::vector<MaskRect>&, std::string&)> fn);
 
+    // Opt in only when the caller accepts either dib_bgra or the owned bgra vector.
+    enum class DibMode { Copy, DirectLarge, AnySizeForTest };
     /// Captures one frame of the bound HWND. Applies privacy black masks; fails closed if mask check fails.
     bool capture_frame(CapturedFrame& out, bool encode_jpeg = true, bool keep_bgra = false,
-                       bool measure_for_test = false);
+                       bool measure_for_test = false, DibMode dib_mode = DibMode::Copy);
     /// Writes a 32-bit frame sequence watermark strip into top row (matching macOS 32-bit WebRTC band).
     static void stamp_seq_watermark(std::vector<uint8_t>& bgra, int w, int h, uint32_t seq);
     static bool read_seq_watermark(const uint8_t* bgra, int w, int h, uint32_t& seq_out);

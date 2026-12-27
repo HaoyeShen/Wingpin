@@ -90,7 +90,7 @@ add_library(wpin_client STATIC
     client/wpin_connect_win.cpp)
 target_include_directories(wpin_client PUBLIC client)
 target_link_libraries(wpin_client PUBLIC ecu_core wpingfx
-    uiautomationcore mfplat mfreadwrite mfuuid dwmapi shcore shell32 wtsapi32)
+    winmm uiautomationcore mfplat mfreadwrite mfuuid dwmapi shcore shell32 wtsapi32)
 
 if(WPIN_SOFTWARE_H264_ROOT OR WPIN_SOFTWARE_JPEG_ROOT)
     if(NOT ECU_RTC_ROOT OR NOT WPIN_SOFTWARE_H264_ROOT OR NOT WPIN_SOFTWARE_JPEG_ROOT)
@@ -183,6 +183,8 @@ if(BUILD_TESTING)
         ecu_test(test_ecu_${suite} "${CPP}/tests/test_ecu_${suite}.cpp")
     endforeach()
     ecu_test(test_windows_boundary tests/test_windows_boundary.cpp)
+    ecu_test(live_queue_test tests/live_queue_test.cpp)
+    ecu_test(live_tools_test tests/live_tools_test.cpp)
     if(CMAKE_CROSSCOMPILING)
         message(STATUS "只交叉编译测试程序。需要在原生 Windows 环境执行验收。")
     else()

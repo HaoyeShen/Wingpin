@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include "wpin_capture.hpp"
+#include "wpin_h264.hpp"
 
 #include <functional>
 #include <memory>
@@ -10,6 +11,12 @@
 #include <string>
 
 namespace wpin::client {
+
+struct VisualDecodedFrame {
+    CapturedFrame frame;
+    H264DecodedFrame yuv;
+    void encode_jpeg(float quality);
+};
 
 // Asynchronous local H.264 and WebRTC bridge. Start and submit do not wait for
 // codecs or transport. Stop invalidates pending data before joining the worker.
@@ -25,7 +32,7 @@ public:
     bool ready() const;
     std::string take_error();
     void submit(CapturedFrame frame);
-    std::optional<CapturedFrame> poll_frame();
+    std::optional<VisualDecodedFrame> poll_frame();
 
     bool send_from_sender(std::string message);
     bool send_from_receiver(std::string message);

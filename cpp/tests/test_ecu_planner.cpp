@@ -431,6 +431,9 @@ void test_planner_sse_backends() {
     assert(prompt.find("DY>0") != std::string::npos && prompt.find("control") != std::string::npos);
     assert(prompt.find("press #N") != std::string::npos);
     assert(prompt.find("press ctrl+l") != std::string::npos);
+    for (const char* key : {"ctrl+a", "ctrl+c", "ctrl+v", "ctrl+f", "ctrl+z", "ctrl+s", "shift+tab", "双 Esc"})
+        assert(prompt.find(key) != std::string::npos);
+    assert(prompt.find("cmd+") == std::string::npos);
 #else
     assert(prompt.find("DY>0") != std::string::npos && prompt.find("cmd") != std::string::npos);
     assert(prompt.find("open \"应用名\"") != std::string::npos);
@@ -459,6 +462,12 @@ void test_planner_sse_backends() {
         assert(normal.find("press #N") != std::string::npos && normal.find("press return") != std::string::npos);
         assert(normal.find("Chrome") == std::string::npos && normal.find("drive ") == std::string::npos);
         const auto guide = build_system_prompt(1024, 640, "guide", {}, &form);
+#ifdef _WIN32
+        assert(guide.find("ctrl+") == std::string::npos);
+        assert(isolated.find("press ctrl+a") != std::string::npos);
+        assert(isolated.find("press ctrl+s") == std::string::npos);
+        assert(isolated.find("press ctrl+z") == std::string::npos);
+#endif
         assert(guide.find("point X Y") != std::string::npos && guide.find("不执行输入") != std::string::npos);
         assert(guide.find("click X Y") == std::string::npos && guide.find("press #N") == std::string::npos);
     }

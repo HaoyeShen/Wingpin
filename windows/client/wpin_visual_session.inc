@@ -1,3 +1,7 @@
+    // Select once per ClientSession. Both transports retain the Hub's authenticated
+    // epoch, action IDs, frame mapping, confirmation and SafetyGate checks.
+    const bool direct_visual = ecu::win::environment("WPIN_VISUAL_TRANSPORT") != "webrtc";
+
     struct VisualControlWake {
         std::mutex mutex;
         std::condition_variable changed;
@@ -29,7 +33,7 @@
     std::thread visual_control_thread;
     std::condition_variable visual_changed;
     std::string visual_epoch, visual_worker_epoch, visual_note;
-    bool visual_begin_sent = false;
+    std::atomic_bool visual_begin_sent{false};
     bool visual_transport_held = false;
     bool visual_ready = false;
     ULONGLONG visual_begin_at = 0;
@@ -41,6 +45,8 @@
     std::deque<std::string> visual_hub_replies;
     ecu::planner::FrameSnapshot visual_latest;
     double visual_latest_at = 0;
+    RECT visual_latest_bounds{};
+    std::vector<MaskRect> visual_latest_masks;
     std::atomic_bool visual_cancel{true};
     std::atomic_bool visual_task_running{false};
     std::thread visual_task;
@@ -48,10 +54,12 @@
     uint64_t visual_task_serial = 0;
 
     void invalidate_visual_locked(std::string reason = {}) {
+        preview_dib.reset();
         visual_epoch.clear();
         visual_ready = false;
         visual_latest = {};
         visual_latest_at = 0;
+        visual_latest_masks.clear();
         visual_pending_id = 0;
         visual_hub_replies.clear();
         visual_result.reset();
@@ -71,6 +79,16 @@
         return true;
     }
 
+    void accept_visual_result_locked(int64_t id, bool ok, const ecu::json::Value& item) {
+        if (id == 0) {
+            if (ok) { visual_ready = true; visual_note = "实时视觉控制已就绪。"; }
+            else invalidate_visual_locked("Hub 拒绝了实时控制，请确认后台共享已就绪。");
+        } else if (id > 0 && static_cast<uint64_t>(id) == visual_pending_id && visual_forwarded) {
+            visual_result = item;
+        }
+        visual_changed.notify_all();
+    }
+
     void on_video_result(const ecu::json::Value& data) {
         const auto* epoch = data.get("session_epoch");
         const auto* id = data.get("id");
@@ -78,6 +96,12 @@
         std::lock_guard lock(mu);
         if (visual_epoch.empty() || epoch->as_string() != visual_epoch ||
             (id->as_int() != 0 && (id->as_int() < 1 || static_cast<uint64_t>(id->as_int()) != visual_pending_id))) return;
+        if (direct_visual) {
+            const auto* ok = data.get("ok");
+            if (ok && ok->is_bool() && visual_begin_sent)
+                accept_visual_result_locked(id->as_int(), ok->as_bool(), data);
+            return;
+        }
         if (visual_hub_replies.size() >= 8) return;
         auto reply = data;
         reply["type"] = "result";
@@ -114,13 +138,7 @@
             if (!label || label->as_string_or("") != "result" || !epoch ||
                 epoch->as_string_or("") != visual_epoch || visual_epoch.empty() || !id || !id->is_int() ||
                 !ok || !ok->is_bool()) continue;
-            if (id->as_int() == 0) {
-                if (ok->as_bool()) { visual_ready = true; visual_note = "实时视觉控制已就绪。"; }
-                else invalidate_visual_locked("Hub 拒绝了实时控制，请确认后台共享已就绪。");
-            } else if (id->as_int() > 0 && static_cast<uint64_t>(id->as_int()) == visual_pending_id && visual_forwarded) {
-                visual_result = *item;
-            }
-            visual_changed.notify_all();
+            accept_visual_result_locked(id->as_int(), ok->as_bool(), *item);
         }
 
         while (const auto wire = visual_media.poll_at_sender()) {
@@ -172,6 +190,7 @@
             desired = visual_epoch;
         }
         if (desired != visual_worker_epoch) {
+            if (lease_enabled && direct_visual && !display) capturer.release_capture_resources();
             visual_begin_sent = false;
             visual_media.stop();
             if (connected.load() && !paused.load() && !update_transport_hold(true)) {
@@ -181,22 +200,67 @@
             }
             visual_worker_epoch = desired;
             if (!desired.empty()) {
-                visual_media.start(desired);
+                if (!direct_visual) visual_media.start(desired);
                 visual_begin_at = GetTickCount64();
             }
         }
         return desired;
     }
 
+    bool publish_visual(const std::string& desired, const CapturedFrame* frame) {
+        if (frame->privacy_held || !frame->hold_reason.empty() || frame->jpeg.empty() ||
+            steady_s() - frame->captured_s > 0.8) return false;
+        {
+            std::lock_guard lock(mu);
+            if (visual_epoch != desired || paused.load() || !hold_reason.empty() || !target_is_available()) return false;
+        }
+        if (visual_transport_held && !update_transport_hold(false)) return false;
+        notify_frame_edge_for_test(frame->seq, true);
+        if (!send_captured_frame(*frame)) return false;
+
+        if (!visual_begin_sent) {
+            auto begin = ecu::json::Value::object();
+            begin["session_epoch"] = desired;
+            visual_begin_sent = true;
+            if (!send_env("video.control.begin", std::move(begin))) {
+                visual_begin_sent = false;
+                return false;
+            }
+        }
+        notify_frame_edge_for_test(frame->seq, false);
+        auto encoded = ecu::fast::base64_encode(frame->jpeg.data(), frame->jpeg.size());
+        std::lock_guard lock(mu);
+        if (visual_epoch == desired && !visual_cancel.load() && !paused.load() &&
+            hold_reason.empty() && target_is_available() && steady_s() - frame->captured_s <= 0.8) {
+            visual_latest = {frame->seq, frame->width, frame->height, std::move(encoded), target_app,
+                             frame->changed, 0, "background", true, {}, {}, {}, false};
+            visual_latest_at = frame->captured_s;
+            visual_latest_bounds = {frame->win_x, frame->win_y,
+                                    frame->win_x + frame->win_w, frame->win_y + frame->win_h};
+            visual_latest_masks = *frame->source_masks;
+            ++visual_verified;
+            visual_changed.notify_all();
+            return true;
+        }
+        return false;
+    }
+
     void service_visual(const std::string& desired) {
         if (desired.empty()) return;
+        if (direct_visual) {
+            std::lock_guard lock(mu);
+            if (visual_epoch == desired && !visual_ready && GetTickCount64() - visual_begin_at > 5500)
+                invalidate_visual_locked("未取得已核验的 JPEG 画面或 Hub 就绪回执。");
+            return;
+        }
         if (std::string error = visual_media.take_error(); !error.empty()) {
             std::lock_guard lock(mu);
             if (visual_epoch == desired) invalidate_visual_locked(std::move(error));
             return;
         }
 
-        if (auto frame = visual_media.poll_frame()) {
+        if (auto decoded = visual_media.poll_frame()) {
+            auto* frame = &decoded->frame;
             float quality = 0;
             {
                 std::lock_guard lock(mu);
@@ -207,33 +271,12 @@
             auto& timing = frame->timing;
             const bool measure = timing.source_started_s != 0.0;
             if (measure) timing.jpeg_started_s = steady_s();
-            frame->jpeg = encode_realtime_jpeg(frame->bgra.data(), frame->width, frame->height, quality, timing);
+            decoded->encode_jpeg(quality);
             if (measure) {
                 timing.jpeg_ready_s = steady_s();
                 timing.jpeg_ms = (timing.jpeg_ready_s - timing.jpeg_started_s) * 1000;
             }
-            if (frame->jpeg.empty()) return;
-            {
-                std::lock_guard lock(mu);
-                if (visual_epoch != desired || paused.load() || !hold_reason.empty() || !target_is_available()) return;
-            }
-            if (visual_transport_held && !update_transport_hold(false)) return;
-            if (!send_captured_frame(*frame)) return;
-
-            if (!visual_begin_sent) {
-                auto begin = ecu::json::Value::object();
-                begin["session_epoch"] = desired;
-                visual_begin_sent = send_env("video.control.begin", std::move(begin));
-            }
-            auto encoded = ecu::fast::base64_encode(frame->jpeg.data(), frame->jpeg.size());
-            std::lock_guard lock(mu);
-            if (visual_epoch == desired) {
-                visual_latest = {frame->seq, frame->width, frame->height, std::move(encoded), target_app,
-                                 frame->changed, 0, "background", true, {}, {}, {}, false};
-                visual_latest_at = frame->captured_s;
-                ++visual_verified;
-                visual_changed.notify_all();
-            }
+            publish_visual(desired, frame);
         }
         std::lock_guard lock(mu);
         if (visual_epoch == desired && !visual_ready && GetTickCount64() - visual_begin_at > 5500)
@@ -269,7 +312,22 @@
         action["id"] = static_cast<int64_t>(id);
         action["expected_seq"] = static_cast<int64_t>(seq);
         action["lines"] = ecu::json::Value::Array{std::string(line)};
-        if (!visual_media.send_from_receiver(ecu::json::dump(action))) {
+        if (direct_visual) {
+            const auto known = std::find_if(sent_frames.begin(), sent_frames.end(), [&](const FrameMapping& f) {
+                return f.seq == seq && steady_s() - f.captured_at < 4.0;
+            });
+            if (known == sent_frames.end() || visual_cancel.load() || !connected.load()) {
+                visual_pending_id = 0;
+                detail = "stale_frame";
+                return false;
+            }
+            visual_forwarded = true;
+            if (!send_env("video.control.action", std::move(action))) {
+                invalidate_visual_locked("实时控制连接已断开。");
+                detail = "control_closed";
+                return false;
+            }
+        } else if (!visual_media.send_from_receiver(ecu::json::dump(action))) {
             visual_pending_id = 0;
             detail = "data_channel_closed";
             return false;
@@ -344,6 +402,21 @@
                     "每次只提出一个动作，禁止依据旧画面推测。";
                 std::string line;
                 bool extra = false;
+                RECT observed_bounds{};
+                std::vector<MaskRect> observed_masks;
+                double captured_at = 0;
+                const bool unavailable = [&] {
+                    std::lock_guard lock(mu);
+                    if (visual_latest.seq != frame->seq) return true;
+                    observed_bounds = visual_latest_bounds;
+                    observed_masks = visual_latest_masks;
+                    captured_at = visual_latest_at;
+                    return visual_cancel.load() || visual_epoch != epoch || !visual_ready || !connected.load() ||
+                        paused.load() || !hold_reason.empty() || !target_is_available() || steady_s() - visual_latest_at >= 0.8;
+                }();
+                if (unavailable || !window_masks_current(observed_bounds, observed_masks) ||
+                    steady_s() - captured_at >= 0.8 || visual_cancel.load() || paused.load() || !connected.load())
+                    return finish("stopped", "安全的视频画面已失效。");
                 const auto error = ecu::planner::stream_model_turn(provider, prompt, turns, *frame,
                     [&](const std::string& answer) {
                         if (line.empty()) { line = answer; return true; }

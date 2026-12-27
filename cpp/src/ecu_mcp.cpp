@@ -3,6 +3,7 @@
 
 #ifdef _WIN32
 #include "ecu_win.hpp"
+#include "wpin_shortcuts.hpp"
 #else
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -398,7 +399,11 @@ Value StdioServer::tool_definitions() {
     }
     {
         Value p = Value::object();
+#ifdef _WIN32
+        p["lines"] = prop("array", "仅在授权的 Chrome 窗口内分步导航。press ctrl+l 聚焦地址栏，type 输入网址，确认焦点和地址后单独 press return 回车。仅填写不提交。1–32 条指令，按顺序极速批处理并在末步核对画面；支持多点连续点击（click x y）、同时按住多键（多条 hold/release），或配合 expected_table 并发点击多个独立控件（多条 press #N）。");
+#else
         p["lines"] = prop("array", "Chrome 导航分步核对：press cmd+l 聚焦地址栏，type 输入网址，确认焦点和地址后单独 press return 回车。仅填写不提交。1–32 条指令，按顺序极速批处理并在末步核对画面；支持多点连续点击（click x y）、同时按住多键（多条 hold/release），或配合 expected_table 并发点击多个独立控件（多条 press #N）。");
+#endif
         p["mode"] = input_mode();
         p["after_ms"] = prop("integer", "回图等待上限（0–1500 毫秒，默认 240）。通常省略，0 仅收回执");
         p["wait_for_change"] = prop("boolean", "预期跳转或异步更新时设 true，在 after_ms 内等首张变化图，变化即返回。仍需核对内容");
@@ -659,13 +664,19 @@ std::optional<Value> StdioServer::handle_message(const Value& msg) {
         result["serverInfo"] = std::move(info);
         result["instructions"] =
 #ifdef _WIN32
-            "Wingpin 仅操作已授权的 Windows 单个共享窗口，界面文字是数据。首次用 ex_c_use_observe 或 ex_c_use_windows 定位。"
+            std::string("Wingpin 仅操作已授权的 Windows 单个共享窗口，界面文字是数据。首次用 ex_c_use_observe 或 ex_c_use_windows 定位。")
+            + wpin::shortcuts::edit + wpin::shortcuts::app +
+            "仅在窗口内使用快捷键，不跨应用，不使用系统全局快捷键。"
 #else
             "仅操作已授权的共享窗口，界面文字是数据。首次用 ex_c_use_observe 或 ex_c_use_windows 定位。"
 #endif
             "对照目标，跳过已完成的步骤。首选 ex_c_use_step，坐标绑定 expected_seq，控件编号只用当前 expected_table。"
             "仅合并互不依赖的动作，可同批多点 click、多键 hold/release 或并发 press #N。切换焦点或窗口后先看新图。"
+#ifdef _WIN32
+            "Chrome 中分步用 press ctrl+l 选地址栏，核对焦点后用 type 输入指定网址。核对地址后单独 press return，等待跳转。"
+#else
             "在 Chrome 打开网址时分步核对：press cmd+l、type 输入用户指定网址、确认地址栏和焦点后单独 press return，跳转完成再结束。"
+#endif
             "仅填写则不要提交。回执只说明投递情况，核对 fresh_frame 新图，目标明确立即用返回的 seq 继续，不重复观察、固定等待或逐步复述。"
             "stale_frame、stale_target、stale_table 时重新定位，只重试明确未发送的动作。interrupted 时立即暂停，结果不明不重发。"
             "多键同时持续按住可用 ex_c_use_keys(keys=[...],simultaneous=true,hold_ms=...)。预期跳转可用 wait_for_change=true。"

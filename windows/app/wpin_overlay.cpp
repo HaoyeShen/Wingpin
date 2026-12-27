@@ -203,6 +203,7 @@ void PointerOverlay::render() {
     const bool resize_needed = (target_w > win_w_ || target_h > win_h_ ||
                                 target_w + 192 < win_w_ || target_h + 192 < win_h_);
     if (resize_needed) {
+        if (target_w <= 0 || target_h <= 0) return;
         win_w_ = target_w;
         win_h_ = target_h;
         surf_.resize(static_cast<uint32_t>(win_w_), static_cast<uint32_t>(win_h_));
@@ -224,8 +225,9 @@ void PointerOverlay::render() {
         const float lx = tip.x - ox;
         const float ly = tip.y - oy;
         const wpin::gfx::Rect pill{lx + 24.0f, ly + 8.0f, 210.0f, 44.0f};
-        cl.liquid_glass(pill, 12.0f, wpin::gfx::Color::rgba(0.08f, 0.12f, 0.24f, 0.90f),
-                        wpin::gfx::Color::hex(0x4FC3FF, 0.7f), wpin::gfx::Color::rgba(1, 1, 1, 0.15f));
+        cl.shadow(pill, 12.0f, 8.0f, wpin::gfx::Color::hex(0x188EFF, 0.32f), 2.5f);
+        cl.liquid_glass(pill, 12.0f, wpin::gfx::Color::rgba(0.08f, 0.12f, 0.24f, 0.92f),
+                        wpin::gfx::Color::hex(0x4FC3FF, 0.85f), wpin::gfx::Color::rgba(1, 1, 1, 0.18f));
         cl.text({pill.x + 10, pill.y + 4, pill.w - 20, pill.h - 8}, question_, 11.5f,
                 wpin::gfx::Color::rgba(0.95f, 0.98f, 1.0f, 1.0f), 500, 0, true);
     }

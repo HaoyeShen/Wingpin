@@ -418,6 +418,10 @@ void Hub::Session::update_privacy_locked(const ecu::json::Value& state) {
     geometry_pending = true;
     meta_dims.clear();
     meta_changed_rect.clear();
+#ifdef _WIN32
+    live_verified_seq = 0;
+    live_density = -1;
+#endif
     meta_display.clear();
     meta_captured.clear();
     state_cv.notify_all();
@@ -918,6 +922,67 @@ void Hub::handle_ws_client(Socket fd) {
                     }
                     return true;
                 };
+#ifdef _WIN32
+                lcb.run_tool = [this, wsess](std::string grant, uint64_t seq, std::string line,
+                    std::shared_ptr<std::atomic_bool> cancel, std::function<void(bool)> complete) {
+                    launch([this, wsess, grant = std::move(grant), seq, line = std::move(line),
+                            cancel = std::move(cancel), complete = std::move(complete)] {
+                        auto sp = wsess.lock();
+                        if (!sp || grant.empty() || !seq || cancel->load()) return complete(false);
+                        auto parsed = ecu::commands::parse_line(line);
+                        auto* cmd = parsed ? std::get_if<ecu::commands::ParsedCommand>(&*parsed) : nullptr;
+                        if (!cmd || (cmd->verb != "click" && cmd->verb != "scroll" &&
+                                     cmd->verb != "type" && cmd->verb != "press")) return complete(false);
+                        int64_t hold = 0;
+                        uint64_t expected = 0;
+                        {
+                            std::lock_guard lock(sp->state_mu);
+                            if (sp->alive.load() && sp->owner && sp->capture_mode == "app" &&
+                                !sp->target_app.empty() && !sp->privacy_blocked_locked() && !sp->action_busy &&
+                                sp->configured_mode == "background" && sp->allows_input_locked("background") &&
+                                !sp->automatic_input && sp->reported_held.empty() && !sp->video_control &&
+                                !sp->planner_task_id && sp->video_frame_compatible_locked(seq)) {
+                                const auto& last = sp->ring.back();
+                                // Only byte-identical guarded heartbeats may supersede the seen frame.
+                                bool identical = sp->live_verified_seq == last.seq;
+                                for (const auto& frame : sp->ring) if (frame.seq >= seq) {
+                                    if (frame.raw_jpeg != last.raw_jpeg || steady_now_s() - frame.captured >= 4.0 ||
+                                        frame.captured <= sp->live_after_action) identical = false;
+                                }
+                                auto inside = [&](const char* name, int limit) {
+                                    auto* v = cmd->args.get(name);
+                                    return v && v->is_int() && v->as_int() >= 0 && v->as_int() < limit;
+                                };
+                                if (identical && (!cmd->is_coord_verb() ||
+                                     (inside("x", last.width) && inside("y", last.height)))) {
+                                    hold = sp->hold_generation;
+                                    expected = last.seq;
+                                }
+                            }
+                        }
+                        if (!expected || cancel->load()) return complete(false);
+                        bool keep = false;
+                        std::string error;
+                        const auto result = dispatch_lines(sp, {line}, expected, "", nullptr, 60, 0, 60,
+                            "执行已授权的单窗口协作操作", "live", "live", false, keep, false, error,
+                            cancel.get(), hold, "background", true, "", false, false, "", nullptr, nullptr, grant);
+                        const auto* values = result.get("value");
+                        const bool ok = !cancel->load() && error.empty() && values && values->is_array() &&
+                            values->as_array().size() == 1 && values->as_array().front().as_string_or("").ends_with(" (ok)");
+                        complete(ok);
+                    });
+                };
+                lcb.frame_current = [wsess](uint64_t seq) {
+                    auto sp = wsess.lock();
+                    if (!sp || !seq) return false;
+                    std::lock_guard lock(sp->state_mu);
+                    if (!sp->alive.load() || sp->privacy_blocked_locked() || sp->ring.empty() ||
+                        sp->live_verified_seq != seq || sp->ring.back().seq != seq) return false;
+                    const auto& img = sp->ring.back();
+                    return img.captured > sp->live_after_action && img.hold_generation == sp->hold_generation &&
+                           steady_now_s() - img.captured < 0.8;
+                };
+#endif
                 lcb.latest_jpeg_b64 = [wsess]() -> std::string {
                     if (auto sp = wsess.lock()) {
                         std::lock_guard<std::mutex> lock(sp->state_mu);
@@ -1007,7 +1072,10 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
         const double received_at = steady_now_s();
         const auto* results = data->get("results");
         if (!results || !results->is_array()) return;
-        std::lock_guard<std::mutex> lock(s->state_mu);
+        std::unique_lock lock(s->state_mu);
+#ifdef _WIN32
+        bool acted = false;
+#endif
         for (const auto& item : results->as_array()) {
             if (!item.is_object()) continue;
             auto* id = item.get("cmd_id");
@@ -1031,11 +1099,22 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
                 }
                 it->second->value = item;
                 it->second->received_at = received_at;
+#ifdef _WIN32
+                acted |= item.get("ok")->as_bool();
+#endif
                 if (!s->ring.empty()) it->second->received_seq = s->ring.back().seq;
                 it->second->ready = true;
             }
         }
         s->state_cv.notify_all();
+#ifdef _WIN32
+        if (acted && s->live && s->live->is_active() && !s->privacy_blocked_locked()) {
+            s->live_after_action = received_at;
+            lock.unlock();
+            s->live->request_fresh_image();
+            s->send_envelope("media.frame.refresh", json::Value::object());
+        }
+#endif
     } else if (type == "media.frame.meta" && data && data->is_object()) {
         const auto* seq_v = data->get("seq");
         if (!seq_v) return;
@@ -1056,8 +1135,14 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
             if (const auto* field = data->get(key)) geometry[key] = *field;
         }
         const std::string disp = geometry.as_object().empty() ? "" : ecu::json::dump(geometry);
-        std::lock_guard<std::mutex> lock(s->state_mu);
+        std::unique_lock<std::mutex> lock(s->state_mu);
         if (!s->frames_held.empty()) return;
+#ifdef _WIN32
+        const auto* verified = data->get("window_privacy_verified");
+        s->live_verified_seq = verified && verified->is_bool() && verified->as_bool() ? seq : 0;
+        const auto* sparse = data->get("live_sparse");
+        s->live_density = (s->live_verified_seq && sparse && sparse->is_bool()) ? int(sparse->as_bool()) : -1;
+#endif
         if (w > 0 && h > 0) s->meta_dims[seq] = {w, h};
         if (!disp.empty()) s->meta_display[seq] = disp;
         std::vector<int> crect;
@@ -1088,11 +1173,12 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
                 if (const auto it = s->meta_captured.find(seq); it != s->meta_captured.end())
                     f.captured = std::min(f.captured, it->second);
                 s->note_geometry_locked(f);
+                s->resume_if_ready_locked();
+                lock.unlock();
+                s->state_cv.notify_all();
                 break;
             }
         }
-        s->resume_if_ready_locked();
-        s->state_cv.notify_all();
     } else if (type == "client.state" && data && data->is_object()) {
 #ifdef _WIN32
         std::lock_guard transition(s->transition_mu);
@@ -1267,7 +1353,13 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
             bool speak = data->get("speak") && data->get("speak")->as_bool();
             // Ordered with live.stop on the same socket. Network setup itself
             // is asynchronous and cannot block the input/stop message pump.
+#ifdef _WIN32
+            const auto* consent = data->get("allow_control");
+            const bool control = consent && consent->is_bool() && consent->as_bool();
+            if (s->alive.load()) s->live->start(prov, speak, live_id, control);
+#else
             if (s->alive.load()) s->live->start(prov, speak, live_id);
+#endif
         }
     } else if (type == "live.stop") {
         if (s->live) s->live->stop(true);
@@ -1637,6 +1729,7 @@ void Hub::handle_ws_binary(const std::shared_ptr<Session>& s, std::string_view d
     if (kind == 0x01 && (seq == 0 || !std::isfinite(encoded_at) || encoded_at < 0)) return;
 #endif
     bool allow_live = false;
+    int64_t hold_generation = 0, stop_generation = 0;
     {
         std::lock_guard lock(s->state_mu);
         if (kind == 0x01) {
@@ -1647,8 +1740,16 @@ void Hub::handle_ws_binary(const std::shared_ptr<Session>& s, std::string_view d
         // process a new screen frame locally, with matching dimensions.
         if (!s->frames_held.empty()) return;
         allow_live = !s->awaiting_fresh_frame;
+        hold_generation = s->hold_generation;
+        stop_generation = s->stop_generation;
     }
+#ifdef _WIN32
+    allow_live = allow_live && cfg_.allows_live() && s->live && s->live->is_active() &&
+                 s->owner && s->capture_mode == "app" && !s->target_app.empty();
+    if (kind == 4 && allow_live) s->live->push_media(kind, raw_ptr, raw_len);
+#else
     if (allow_live && cfg_.allows_live() && s->live && s->live->is_active()) s->live->push_media(kind, raw_ptr, raw_len);
+#endif
     if (kind != 0x01) return;
 
     const char* jpeg_ptr = data.data() + 13;
@@ -1659,8 +1760,11 @@ void Hub::handle_ws_binary(const std::shared_ptr<Session>& s, std::string_view d
     entry.raw_jpeg.assign(jpeg_ptr, jpeg_len);
     entry.jpeg_b64 = ecu::fast::base64_encode(reinterpret_cast<const uint8_t*>(jpeg_ptr), jpeg_len);
 
-    std::lock_guard<std::mutex> lock(s->state_mu);
-    entry.hold_generation = s->hold_generation;
+    std::unique_lock<std::mutex> lock(s->state_mu);
+    // Frame preparation can overlap a local stop or a privacy transition.
+    if (!s->alive.load() || s->hold_generation != hold_generation || s->stop_generation != stop_generation ||
+        !s->frames_held.empty()) return;
+    entry.hold_generation = hold_generation;
     if (auto it = s->meta_dims.find(seq); it != s->meta_dims.end()) {
         entry.width = it->second.first;
         entry.height = it->second.second;
@@ -1678,7 +1782,24 @@ void Hub::handle_ws_binary(const std::shared_ptr<Session>& s, std::string_view d
     s->note_geometry_locked(s->ring.back());
     while (s->ring.size() > kMaxRingFrames) s->ring.pop_front();
     s->resume_if_ready_locked();
+#ifdef _WIN32
+    const auto& image = s->ring.back();
+    const double now = steady_now_s();
+    const bool verified = allow_live && s->live_verified_seq == seq && !s->privacy_blocked_locked() &&
+        image.width > 0 && image.height > 0 && !image.display.empty() && s->meta_captured.contains(seq) &&
+        image.captured > s->live_after_action && image.captured <= now && now - image.captured < 0.8 &&
+        raw_len >= 4 && raw_ptr[0] == 0xff && raw_ptr[1] == 0xd8 &&
+        raw_ptr[raw_len-2] == 0xff && raw_ptr[raw_len-1] == 0xd9;
+    const auto& region = image.changed_rect;
+    const int density = verified ? s->live_density : -1;
+    const bool significant = density != 1 && region.size() == 4 &&
+        int64_t(region[2]) * region[3] >= int64_t(image.width) * image.height / 100;
+#endif
+    lock.unlock();
     s->state_cv.notify_all();
+#ifdef _WIN32
+    if (verified) s->live->push_media(kind, raw_ptr, raw_len, seq, significant);
+#endif
 }
 
 void Hub::handle_unix_client(Control fd) {
@@ -3021,7 +3142,8 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                                      bool roi,
                                      const std::string& feedback_mode,
                                      const PlannedFrame* plan,
-                                     const planner::BrowserGuard* browser_guard) {
+                                     const planner::BrowserGuard* browser_guard,
+                                     const std::string& live_grant) {
     error_out.clear();
     auto fail = [&](const std::string& msg) -> ecu::json::Value {
         error_out = msg;
@@ -3048,7 +3170,9 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
     auto before_write = [&] {
         // This final check also runs inside the WebSocket write lock. Return
         // stale_frame ONLY when no command bytes could have been sent.
-        if (Clock::now() >= task_deadline) {
+        if (!live_grant.empty() && (!cancelled || cancelled->load())) {
+            error_out = "实时协作授权已失效。";
+        } else if (Clock::now() >= task_deadline) {
             error_out = "任务已达到超时上限。";
         } else if (bind_plan && (s->geometry_pending.load() ||
                                 s->geometry_generation.load() != plan->geometry_generation)) {
@@ -3110,7 +3234,7 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             return fail("请先在原模式松开按键或鼠标。");
         if (!s->ring.empty()) {
             frame_seq = s->ring.back().seq;
-            before_jpeg = s->ring.back().raw_jpeg;
+            if (after_ms > 0) before_jpeg = s->ring.back().raw_jpeg;
             before_display = s->ring.back().display;
         }
         wire_seq = frame_seq;
@@ -3127,13 +3251,13 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                     !s->ring.back().captured_after(browser_guard->captured_after) || s->capture_mode != "app" ||
                     !s->capabilities.contains("browser.address-guard") || s->native_busy_locked())
                     return fail("stale_frame: 地址栏操作需要重新观察。");
-            } else if (plan->seq >= s->ring.front().seq || plan->jpeg != before_jpeg) {
+            } else if (plan->seq >= s->ring.front().seq || plan->jpeg != s->ring.back().raw_jpeg) {
                 wire_seq = plan->seq;
             }
         }
         // Video has its own cancellation token and epoch. Do not treat it
         // as a built-in planner task or let an MCP client forge task ownership.
-        if (cancelled && video_epoch.empty()) {
+        if (cancelled && video_epoch.empty() && live_grant.empty()) {
             if (cancelled != s->task_cancel.get() || s->planner_task_id <= 0) return fail("任务已失效。");
             task_turn = "task:" + std::to_string(s->planner_task_id);
         }
@@ -3329,6 +3453,7 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             }
             if (drag_hz > 0) cobj["drag_hz"] = drag_hz;
             if (!video_epoch.empty()) cobj["video_epoch"] = video_epoch;
+            if (!live_grant.empty()) cobj["live_grant"] = live_grant;
             if (!cues.empty()) {
                 ecu::json::Value cue_obj = ecu::json::Value::object();
                 cue_obj["id"] = cues[i].id;

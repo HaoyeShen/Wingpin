@@ -125,6 +125,11 @@ private:
         std::string target_app;
         std::string frames_held;
         bool awaiting_fresh_frame = false;
+#ifdef _WIN32
+        uint64_t live_verified_seq = 0;
+        int live_density = -1;
+        double live_after_action = 0;
+#endif
         std::optional<uint32_t> last_frame_seq;
         int64_t hold_generation = 0;
         int64_t stop_generation = 0;
@@ -270,7 +275,8 @@ private:
                                     bool roi = false,
                                     const std::string& feedback_mode = {},
                                     const PlannedFrame* plan = nullptr,
-                                    const planner::BrowserGuard* browser_guard = nullptr);
+                                    const planner::BrowserGuard* browser_guard = nullptr,
+                                    const std::string& live_grant = {});
 
     ecu::json::Value run_native_query(const std::shared_ptr<Session>& s,
                                       const std::string& op,

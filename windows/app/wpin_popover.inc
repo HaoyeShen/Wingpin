@@ -138,7 +138,12 @@ void build_popover(AppState& s, CommandList& cl, const SessionSnapshot& snap, fl
         panel_button(cl, s, hits, s.popover_hover, p, voice, "", 916, s.voice_listening);
         const Color wave = s.voice_listening ? Color::hex(0xFFFFFF) : p.accentPrimary;
         for (int i = 0; i < 5; ++i) {
-            const float x = 30.5f + i * 3.5f, bar = 2.0f + (2 - std::abs(2 - i)) * 1.7f;
+            const float x = 30.5f + i * 3.5f;
+            const float base = 2.0f + (2 - std::abs(2 - i)) * 1.7f;
+            const float anim_mul = (s.anim.enabled && (s.voice_listening || snap.live_active))
+                ? (0.55f + 0.55f * std::fabs(std::sin(s.anim.pulse_phase * 1.8f + i * 0.85f)))
+                : 1.0f;
+            const float bar = std::clamp(base * anim_mul, 1.5f, 7.5f);
             cl.line({x, 80.5f - bar}, {x, 80.5f + bar}, 1.65f, wave);
         }
         if (!s.composer_edit || !IsWindowVisible(s.composer_edit)) {
@@ -173,8 +178,12 @@ void build_popover(AppState& s, CommandList& cl, const SessionSnapshot& snap, fl
     panel_button(cl, s, hits, s.popover_hover, p, {228, 162, 104, 28},
                  tr(L, "紧急停止", "Stop (Esc×2)"), snap.connected ? 203 : 0);
 
-    cl.shadow({14, 216, 332, 111}, 14, 6.0f, p.shadow, 2.0f);
-    cl.rect({14, 216, 332, 111}, 14, p.cardFill, 1, p.cardBorder);
+    const bool live_card_glow = (snap.live_active || snap.visual_ready) && s.anim.enabled;
+    const float card_pulse = live_card_glow ? (0.5f + 0.5f * std::sin(s.anim.pulse_phase)) : 0.0f;
+    cl.shadow({14, 216, 332, 111}, 14, 6.0f + card_pulse * 3.0f,
+              live_card_glow ? Color::rgba(p.success.r, p.success.g, p.success.b, 0.16f + card_pulse * 0.12f) : p.shadow, 2.0f);
+    cl.rect({14, 216, 332, 111}, 14, p.cardFill, live_card_glow ? 1.25f : 1.0f,
+            live_card_glow ? wpin::app::color_lerp(p.cardBorder, p.success, 0.35f + 0.35f * card_pulse) : p.cardBorder);
     const auto& live_model = kLiveModels[s.live_model_idx];
     const auto* live_status = snap.live_active ? tr(L, "已连接", "Connected")
                             : snap.live_connecting ? tr(L, "正在连接", "Connecting")

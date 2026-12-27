@@ -261,7 +261,9 @@ BoundedGet get_bounded(const std::string& url, const Headers& headers, double ti
 
 void live_loop(const std::string& url, const Headers& headers, const std::string& setup,
                const std::atomic_bool& cancelled, const std::function<void()>& ready,
-               const std::function<std::string()>& next, const std::function<void(const std::string&)>& received) {
+               const std::function<std::string()>& next, const std::function<void(const std::string&)>& received,
+               void* media_ready, const std::function<void()>& on_sent,
+               const std::function<uint32_t()>& next_wait_ms) {
     Request req(Url(url), headers, nullptr, deadline(20), &cancelled, true);
     require(req.status == 101);
     Pending ws;
@@ -284,7 +286,16 @@ void live_loop(const std::string& url, const Headers& headers, const std::string
                                             nullptr, nullptr) == NO_ERROR);
             pending = true;
         }
-        const auto result = WaitForSingleObject(ws.read.h, 15);
+        DWORD wait_ms = 15;
+        if (media_ready && next_wait_ms) {
+            const auto hint = next_wait_ms();
+            wait_ms = hint == 0 ? 0 : std::min<DWORD>(15, hint);
+        }
+        // Receive completion always wins a tie. Either event is auto-reset.
+        // Keep 15 ms ceiling for expiry, privacy, and cancellation.
+        const HANDLE events[]{ws.read.h, media_ready};
+        const auto result = media_ready ? WaitForMultipleObjects(2, events, FALSE, wait_ms)
+                                        : WaitForSingleObject(ws.read.h, 15);
         require(!ws.failed && result != WAIT_FAILED);
         if (result == WAIT_OBJECT_0) {
             pending = false;
@@ -297,7 +308,10 @@ void live_loop(const std::string& url, const Headers& headers, const std::string
                 message.clear();
             }
         }
-        if (auto data = next(); !data.empty()) send(std::move(data));
+        if (auto data = next(); !data.empty()) {
+            send(std::move(data));
+            if (on_sent) on_sent();
+        }
     }
 }
 }  // namespace ecu::win

@@ -395,4 +395,10 @@ void open_model_catalog(AppState& s) {
     ShowWindow(c.hwnd, SW_SHOW);
     SetForegroundWindow(c.hwnd);
     SetFocus(c.search);
+    const bool has_key = (c.provider == 5) ||
+        (c.provider >= 0 && c.provider < static_cast<int>(s.task_keys.size()) &&
+         (s.task_keys[c.provider].stored || s.task_keys[c.provider].available_in_environment));
+    if (!c.destination.empty() && has_key) {
+        refresh_model_catalog(s);
+    }
 }

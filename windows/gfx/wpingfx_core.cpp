@@ -677,14 +677,14 @@ private:
             uint32_t light, dark;
             float opacity;
         };
-        // Calm, refined atmospheric backdrop (muted cool tones so elevated cards read cleanly).
+        // Exact macOS SettingsSurface / LiquidBackdrop palette & light positions.
         constexpr Light lights[] = {
-            {-0.10f, 0.12f, 270.0f, 0xD7ECFF, 0x0C3A5E, 0.55f},
-            {1.05f, 0.16f, 255.0f, 0xE2E8FF, 0x202A5A, 0.50f},
-            {0.82f, 1.10f, 270.0f, 0xF0E6F8, 0x2E1F48, 0.36f},
-            {0.02f, 1.02f, 235.0f, 0xDCEEFF, 0x0E2F5A, 0.44f},
+            {-0.09f, 0.37f, 245.0f, 0x4AE3E1, 0x007D8B, 0.81f},
+            { 1.02f, 0.57f, 230.0f, 0xA09BFF, 0x50449D, 1.00f},
+            { 0.79f, 1.12f, 264.0f, 0xFFAED9, 0x863E72, 1.00f},
+            { 0.01f, 0.99f, 206.0f, 0x6AAEFC, 0x144CA3, 0.80f},
         };
-        const Color base = Color::hex(key.dark ? 0x0B1120 : 0xF4F7FB);
+        const Color base = Color::hex(key.dark ? 0x10162B : 0xE8F4FF);
         const auto store = [](const Color& c) {
             return 0xFF000000u | (static_cast<uint32_t>(to_u8(c.r)) << 16) |
                    (static_cast<uint32_t>(to_u8(c.g)) << 8) | to_u8(c.b);

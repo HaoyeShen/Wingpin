@@ -208,8 +208,9 @@ int require_wgc_geometry(HWND hwnd, DWORD fixture_pid, const fs::path& cmd) {
     OffsetRect(&secret_rect, -outer.left, -outer.top);
     if (IsRectEmpty(&secret_rect) || !PtInRect(&visible, {secret_rect.left, secret_rect.top}) ||
         !PtInRect(&visible, {secret_rect.right - 1, secret_rect.bottom - 1})) return finish("password_geometry");
-    if (!next_frame(frame) || !frame.password_masked || !all_pixels(frame, secret_rect, black) || !reference(frame))
-        return finish("password_mask");
+    if (!next_frame(frame)) return finish("password_frame_unavailable");
+    if (!frame.password_masked || !all_pixels(frame, secret_rect, black)) return finish("password_mask");
+    if (!reference(frame)) return finish("password_reference");
 
     const auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW window_class{};
@@ -260,6 +261,8 @@ int wmain(int argc, wchar_t** argv) {
     const auto state = dir / L"state.json", cmd = dir / L"cmd.txt";
 
     std::wstring cmdline = L"\"" + fixture.native() + L"\" --state \"" + state.native() + L"\" --cmd \"" + cmd.native() + L"\"";
+    // Match the physical 480x320 test window even on scaled desktops.
+    if (!require_wgc) cmdline += L" --latency-physical";
     STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(fixture.c_str(), cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return 2;
@@ -326,9 +329,15 @@ int wmain(int argc, wchar_t** argv) {
     write_cmd(cmd, "secret_on:1");
     for (int i = 0; i < 60 && !read_bool(state, "secret"); ++i) Sleep(20);
     Sleep(50);
+    const HWND secret = GetDlgItem(hwnd, 202);
+    RECT secret_rect{};
+    const RECT client_screen{c0.x, c0.y, c0.x + cw, c0.y + ch};
+    RECT visible{};
+    const bool secret_visible = secret && IsWindowVisible(secret) && GetWindowRect(secret, &secret_rect) &&
+                                IntersectRect(&visible, &secret_rect, &client_screen) && EqualRect(&visible, &secret_rect);
     CapturedFrame f_sec;
     bool sec_cap_ok = cap.capture_frame(f_sec, false, true);
-    bool sec_masked = sec_cap_ok && f_sec.password_masked && !f_sec.password_masks.empty() &&
+    bool sec_masked = secret_visible && sec_cap_ok && f_sec.password_masked && !f_sec.password_masks.empty() &&
                       center_is_black(f_sec, f_sec.password_masks.front());
     // Also verify second frame (fast path hit WITH active password mask!)
     CapturedFrame f_sec2;

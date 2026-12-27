@@ -37,6 +37,7 @@ struct LiveOptions {
     std::string provider;
     std::wstring microphone;
     bool speak = true;
+    bool allow_control = false;  // Explicit consent per session; never persisted.
 };
 
 struct SessionSnapshot {
@@ -47,6 +48,7 @@ struct SessionSnapshot {
     std::string status;
     std::string target_app;
     uint32_t last_seq = 0;
+    uint32_t rejected_encoded_seq_for_test = 0;
     int width = 0, height = 0;
     double last_capture_ms = 0.0;
     double last_action_ms = 0.0;
@@ -90,6 +92,8 @@ public:
     bool start_display(HMONITOR monitor, const SessionConfig& cfg, std::string& error_out);
     void stop();
     bool is_connected() const;
+    double combined_cpu_ms_for_test() const;
+    bool direct_visual_for_test() const;
 
     void set_mode(const std::string& mode);
     void set_quality(int max_edge, float jpeg_quality);
@@ -105,6 +109,7 @@ public:
     bool start_visual_task(std::string text, std::string provider, std::string& error);
     bool visual_step_for_test(const std::string& line, std::string& error);
     std::optional<FrameDiagnostics> frame_diagnostics_for_test(uint64_t seq) const;
+    bool at_frame_edge_for_test(bool before_verify, std::function<void(uint32_t)> callback);
     static bool realtime_visual_available();
     void approve_confirm(const std::string& confirm_id, bool allow);
     void emergency_stop(const char* reason = "user_stop");

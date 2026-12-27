@@ -188,8 +188,31 @@ void apply_cmd(HWND hwnd, const std::string& cmd) {
     write_state(hwnd);
 }
 
+// One-shot race fixture. Toggle the real Edit after the first query has
+// sampled its old state, before the capturer can finish its second scan.
+WNDPROC original_edit_proc = nullptr;
+LRESULT CALLBACK change_after_read(HWND edit, UINT msg, WPARAM wp, LPARAM lp) {
+    const auto original = original_edit_proc;
+    const auto result = CallWindowProcW(original, edit, msg, wp, lp);
+    if (msg == EM_GETPASSWORDCHAR) {
+        SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(original));
+        SendMessageW(edit, EM_SETPASSWORDCHAR, L'*', 0);
+    }
+    return result;
+}
+
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_APP + 201:  // Test-only password transition on the fixture's UI thread.
+            if (wp == 2) {
+                if (original_edit_proc) return 0;
+                const auto edit = GetDlgItem(hwnd, kEditNote);
+                original_edit_proc = reinterpret_cast<WNDPROC>(
+                    SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(change_after_read)));
+                return original_edit_proc ? 1 : 0;
+            }
+            SendDlgItemMessageW(hwnd, kEditNote, EM_SETPASSWORDCHAR, wp ? L'*' : 0, 0);
+            return 1;
         case WM_PRINT:
         case WM_PRINTCLIENT: {
             if (g_print_calls.capacity() == 0) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -307,6 +330,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int) {
+    // Use physical pixels for latency runs, independent of desktop scaling.
+    const bool physical = wcsstr(cmdline, L"--latency-physical") != nullptr;
+    if (physical) SetProcessDPIAware();
+    wchar_t wide[2]{};
+    const bool hd = physical && GetEnvironmentVariableW(L"WPIN_BENCH_720P", wide, 2) == 1 && wide[0] == L'1';
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i + 1 < argc; ++i) {
@@ -340,7 +368,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int) {
     RegisterClassW(&wc);
 
     HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"Wingpin Test Fixture",
-                                WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, 140, 120, 480, 320,
+                                WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX, 140, 120, hd ? 1280 : 480, hd ? 720 : 320,
                                 nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 1;
     ShowWindow(hwnd, SW_SHOW);

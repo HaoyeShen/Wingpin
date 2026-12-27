@@ -874,10 +874,16 @@ void change_credential(AppState& s, bool realtime, bool remove) {
     }
     clear_credential_edit(edit);
     refresh_credentials(s);
-    if (ok) s.status_banner = remove ? tr(s.lang, "已删除保存的密钥。", "Saved key deleted.")
-                                    : tr(s.lang, "已保存到 Windows 凭据管理器。", "Saved to Windows Credential Manager.");
-    else s.status_banner = remove ? tr(s.lang, "无法删除已保存的密钥。", "Could not delete the saved key.")
-                                  : tr(s.lang, "无法保存密钥，请输入有效的新密钥。", "Could not save the key. Enter a valid new key.");
+    if (ok) {
+        set_banner(s, remove ? tr(s.lang, "已删除保存的密钥。", "Saved key deleted.")
+                             : tr(s.lang, "已保存到 Windows 凭据管理器。", "Saved to Windows Credential Manager."), false);
+        if (!realtime && !remove && !s.active_display && s.pending_confirm_id.empty()) {
+            open_model_catalog(s);
+        }
+    } else {
+        set_banner(s, remove ? tr(s.lang, "无法删除已保存的密钥。", "Could not delete the saved key.")
+                             : tr(s.lang, "无法保存密钥，请输入有效的新密钥。", "Could not save the key. Enter a valid new key."), true);
+    }
 }
 
 std::string provider_spec(const AppState& s) {
@@ -917,9 +923,10 @@ void begin_share(AppState& s) {
     if (s.display_scope) {
         show_permissions(s);
         refresh_displays(s);
+        if (s.selected_display < 0 && !s.displays.empty()) s.selected_display = 0;
         const auto* chosen = selected_display(s);
         if (!chosen) {
-            s.status_banner = tr(s.lang, "请先选择一个显示器。", "Select one display first.");
+            set_banner(s, tr(s.lang, "未检测到可用显示器，请刷新后重试。", "No usable display found. Refresh and try again."), true);
             return;
         }
         const DisplayChoice display = *chosen;
@@ -941,14 +948,17 @@ void begin_share(AppState& s) {
         if (!still_selected || !same_display(display, *still_selected) ||
             !inspect_display(display.handle, current) || !same_display(display, current)) {
             refresh_displays(s);
-            s.status_banner = tr(s.lang, "显示器已变化，请重新选择并确认。", "The display changed. Select it again to confirm.");
+            set_banner(s, tr(s.lang, "显示器已变化，请重新选择并确认。", "The display changed. Select it again to confirm."), true);
             return;
         }
         end_share(s);
-        if (s.session.start_display(display.handle, cfg, s.status_banner)) {
+        std::string start_err;
+        if (s.session.start_display(display.handle, cfg, start_err)) {
             s.active_display = display.handle;
             s.confirmed_display = display;
-            s.status_banner.clear();
+            set_banner(s, "");
+        } else {
+            set_banner(s, start_err.empty() ? tr(s.lang, "无法开始共享显示器。", "Could not start display sharing.") : start_err, true);
         }
         return;
     }
@@ -965,7 +975,7 @@ void begin_share(AppState& s) {
     WindowInfo current{};
     if (!inspect_window(target, current) || current.pid != selected.pid) {
         refresh_windows(s);
-        s.status_banner = tr(s.lang, "共享窗口已失效，请重新选择。", "Select the shared window again.");
+        set_banner(s, tr(s.lang, "共享窗口已失效，请重新选择。", "Select the shared window again."), true);
         return;
     }
     const auto cfg = share_config(s, false);
@@ -981,9 +991,12 @@ void begin_share(AppState& s) {
             current.pid != selected.pid) return;
     }
     end_share(s);
-    if (s.session.start(target, cfg, s.status_banner)) {
+    std::string start_err;
+    if (s.session.start(target, cfg, start_err)) {
         s.active_target = target;
-        s.status_banner.clear();
+        set_banner(s, "");
+    } else {
+        set_banner(s, start_err.empty() ? tr(s.lang, "无法开始共享窗口。", "Could not start window sharing.") : start_err, true);
     }
 }
 
@@ -1112,8 +1125,8 @@ void copy_diagnostics(AppState& s) {
     refresh_credentials(s);
     const auto snapshot = s.session.snapshot(false);
     const bool copied = copy_text(s.main_hwnd, diagnostics_text(s, snapshot, diagnostics_windows_build(), active_scope_valid(s)));
-    s.status_banner = copied ? tr(s.lang, "已复制诊断信息。", "Diagnostics copied.")
-                             : tr(s.lang, "无法写入剪贴板。", "Clipboard unavailable.");
+    set_banner(s, copied ? tr(s.lang, "已复制诊断信息。", "Diagnostics copied.")
+                         : tr(s.lang, "无法写入剪贴板。", "Clipboard unavailable."), !copied);
 }
 
 LRESULT CALLBACK panel_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -1286,14 +1299,14 @@ void apply_events(AppState& s) {
             stop_realtime_modes(s);
             hide_reply(s);
             if (s.recording) { s.movie.stop(); s.recording = false; }
-            s.status_banner = tr(s.lang, "已急停，再次共享才能恢复。", "Stopped. Start a new share to resume.");
+            set_banner(s, tr(s.lang, "已急停，再次共享才能恢复。", "Stopped. Start a new share to resume."), true);
             redraw = true;
         } else if (event.type == EventType::Movie) {
             if (event.id == std::to_string(s.recording_id)) s.recording = false;
             s.last_recording_path = event.text;
             redraw = true;
         } else if (event.type == EventType::Error) {
-            s.status_banner = event.text;
+            set_banner(s, event.text, true);
             redraw = true;
         }
     }
@@ -1316,7 +1329,7 @@ void submit_composer(AppState& s) {
     const auto snap = s.session.snapshot(false);
     if (snap.live_active || snap.live_connecting) return;
     if (!snap.connected || snap.paused || snap.privacy_held || !active_scope_valid(s)) {
-        s.status_banner = tr(s.lang, "请先共享一个可用窗口或显示器。", "Share an available window or display first.");
+        set_banner(s, tr(s.lang, "请先共享一个可用窗口或显示器。", "Share an available window or display first."), true);
         show_permissions(s);
         return;
     }
@@ -1533,12 +1546,25 @@ void toggle_live_mode(AppState& s) {
     const auto serial = share_serial;
     if (s.live_microphone.empty() && !select_live_microphone(s, s.popover_hwnd)) return;
     const auto& model = kLiveModels[s.live_model_idx];
-    const LiveOptions options{model.spec, s.live_microphone, s.live_playback};
-    const auto message = s.lang == Lang::Zh
+    LiveOptions options{model.spec, s.live_microphone, s.live_playback};
+    if (s.mode == "background" && !options.provider.starts_with("gemini-duplex:")) {
+        const auto picked = realtime_menu(s, s.popover_hwnd, {
+            s.lang == Lang::Zh ? L"仅陪伴（只看不动）" : L"Observe and talk only",
+            s.lang == Lang::Zh ? L"协作操控（仅当前窗口）" : L"Control this window"});
+        if (picked > 1) return;
+        options.allow_control = picked == 1;
+    }
+    auto message = s.lang == Lang::Zh
         ? std::string("启动 ") + model.name + " 后，将向该服务商实时发送已做隐私遮罩的共享窗口画面和麦克风「" +
               s.live_mic_label + "」的声音。" + (options.speak ? "本机将播放模型的语音答复。" : "本机仅显示文字答复。")
         : std::string("Start ") + model.name + "? The provider will receive masked frames from the shared window and audio from “" +
               s.live_mic_label + "”. " + (options.speak ? "Model replies will play on this computer." : "Replies will appear as text.");
+    if (options.allow_control) {
+        message += tr(s.lang, "\n允许模型在本次共享窗口内后台点击、输入、滚动和按键。双击 Esc 可急停。",
+                      "\nAllow background clicks, typing, scrolling and keys in this shared window. Press Esc twice to stop.");
+    } else {
+        message += tr(s.lang, "\n仅陪伴，不执行桌面操作。", "\nObserve only. No desktop actions.");
+    }
     if (!confirm_local(s, message.c_str(), message.c_str())) return;
     snap = s.session.snapshot(false);
     if (target != s.active_target || serial != share_serial || !realtime_available(s, snap) ||
@@ -1621,8 +1647,10 @@ void handle_click(AppState& s, int id) {
         if (display != s.display_scope) {
             end_share(s);
             s.display_scope = display;
-            if (display) refresh_displays(s);
-            else refresh_windows(s);
+            if (display) {
+                refresh_displays(s);
+                if (s.selected_display < 0 && !s.displays.empty()) s.selected_display = 0;
+            } else refresh_windows(s);
         }
     } else if (id == kChooseDisplay) {
         if (s.display_scope) choose_display(s);
@@ -1774,7 +1802,7 @@ void handle_click(AppState& s, int id) {
         const auto& client = s.clients[id - 500];
         const auto exe = ecu::win::utf8((ecu::win::executable_dir() / L"ecu-mcp.exe").native());
         std::string message;
-        if (!set_client_attached(client.id, exe, !client.attached, message)) s.status_banner = message;
+        if (!set_client_attached(client.id, exe, !client.attached, message)) set_banner(s, message, true);
         refresh_clients(s);
     } else if (id == 510) refresh_clients(s);
     else if (id == kCopyDiagnostics) copy_diagnostics(s);
@@ -2176,8 +2204,16 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool anim_pop_dirty = false;
             const auto anim_snap = s.session.snapshot(false);
             const bool active_dot = (anim_snap.connected && !anim_snap.paused && !anim_snap.privacy_held) || s.recording;
-            const bool pulse_main_visible = active_dot && s.tab == Tab::Home && IsWindowVisible(s.main_hwnd) && !IsIconic(s.main_hwnd);
-            const bool pulse_pop_visible = active_dot && s.popover_open;
+            bool has_attached_client = false;
+            for (const auto& client : s.clients) {
+                if (client.attached && !client.conflict) {
+                    has_attached_client = true;
+                    break;
+                }
+            }
+            const bool home_pulse = active_dot || has_attached_client || s.history_daily[6] > 0;
+            const bool pulse_main_visible = home_pulse && s.tab == Tab::Home && IsWindowVisible(s.main_hwnd) && !IsIconic(s.main_hwnd);
+            const bool pulse_pop_visible = (active_dot || s.voice_listening || anim_snap.live_active || anim_snap.visual_ready) && s.popover_open;
             const float pop_target_h = s.popover_open ? static_cast<float>(popover_height(s, anim_snap)) : 0.0f;
             s.anim.tick(dt_s, !s.status_banner.empty(), s.popover_open, pop_target_h,
                         pulse_main_visible, pulse_pop_visible, anim_main_dirty, anim_pop_dirty);

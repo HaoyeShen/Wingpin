@@ -17,5 +17,7 @@ BoundedGet get_bounded(const std::string& url, const Headers& headers, double ti
                        size_t max_bytes, const std::atomic_bool* cancelled);
 void live_loop(const std::string& url, const Headers& headers, const std::string& setup,
                const std::atomic_bool& cancelled, const std::function<void()>& ready,
-               const std::function<std::string()>& next, const std::function<void(const std::string&)>& received);
+               const std::function<std::string()>& next, const std::function<void(const std::string&)>& received,
+               void* media_ready = nullptr, const std::function<void()>& on_sent = {},
+               const std::function<uint32_t()>& next_wait_ms = {});
 }  // namespace ecu::win

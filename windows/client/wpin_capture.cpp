@@ -26,12 +26,16 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <tuple>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <utility>
 
 using Microsoft::WRL::ComPtr;
@@ -252,9 +256,97 @@ bool query_chrome_key(HWND hwnd, const RECT& wr, int w, int h, ChromeKey& key, b
 }
 
 struct PrintWindowBitmap {
+private:
+    struct Dib {
+        Dib() = default;
+        Dib(const Dib&) = delete;
+        Dib& operator=(const Dib&) = delete;
+        ~Dib() { clear(); }
+
+        void clear() {
+            if (pixels) SecureZeroMemory(pixels, bytes);
+            if (bitmap) DeleteObject(bitmap);
+            bitmap = nullptr;
+            pixels = nullptr;
+            bytes = 0;
+        }
+
+        HBITMAP bitmap = nullptr;
+        uint8_t* pixels = nullptr;
+        size_t bytes = 0;
+    };
+
+    struct LeaseSlot {
+        Dib spare;
+        bool in_use = false;
+        bool reusable = false;
+    };
+
+    struct LeasePool {
+        std::mutex mutex;
+        std::array<LeaseSlot, 2> slots;
+    };
+
+    struct Lease {
+        ~Lease() {
+            if (const auto owner = pool.lock()) {
+                std::lock_guard lock(owner->mutex);
+                auto& slot = owner->slots[index];
+                if (slot.reusable) {
+                    std::swap(slot.spare.bitmap, dib.bitmap);
+                    std::swap(slot.spare.pixels, dib.pixels);
+                    std::swap(slot.spare.bytes, dib.bytes);
+                }
+                slot.in_use = false;
+            }
+        }
+
+        std::weak_ptr<LeasePool> pool;
+        size_t index = 0;
+        Dib dib;
+    };
+
+    // Capture and reset run on the producer thread. Consumers can release leases anywhere.
+    std::shared_ptr<LeasePool> lease_pool;
+    int lease_w = 0, lease_h = 0;
+    bool lease_ready = false;
+    bool slot_reused = false;
+
+    void invalidate_lease_cache() {
+        if (!lease_pool) return;
+        std::lock_guard lock(lease_pool->mutex);
+        for (auto& slot : lease_pool->slots) {
+            slot.reusable = false;
+            slot.spare.clear();
+        }
+    }
+
+    void reuse_leased_dib(int w, int h) {
+        if (!lease_pool || bitmap) return;
+        std::lock_guard lock(lease_pool->mutex);
+        for (auto& slot : lease_pool->slots) {
+            if (!slot.spare.bitmap) continue;
+            slot_reused = true;
+            bitmap = std::exchange(slot.spare.bitmap, nullptr);
+            pixels = std::exchange(slot.spare.pixels, nullptr);
+            slot.spare.bytes = 0;
+            width = w;
+            height = h;
+            break;
+        }
+    }
+
+public:
+    bool reused_slot() const { return slot_reused; }
+    PrintWindowBitmap() = default;
+    PrintWindowBitmap(const PrintWindowBitmap&) = delete;
+    PrintWindowBitmap& operator=(const PrintWindowBitmap&) = delete;
     ~PrintWindowBitmap() { reset(); }
 
     void reset() {
+        lease_ready = false;
+        invalidate_lease_cache();
+        lease_w = lease_h = 0;
         if (pixels) SecureZeroMemory(pixels, static_cast<size_t>(width) * height * 4);
         if (bitmap) DeleteObject(bitmap);
         bitmap = nullptr;
@@ -269,6 +361,35 @@ struct PrintWindowBitmap {
         chrome_base.clear();
         chrome_valid = false;
         chrome_key = {};
+    }
+
+    // The caller publishes pixels only after the final privacy checks and redaction.
+    std::shared_ptr<const uint8_t> lease_pixels() {
+        if (!lease_ready || !bitmap || !pixels) return {};
+        try {
+            if (!lease_pool) lease_pool = std::make_shared<LeasePool>();
+            std::lock_guard lock(lease_pool->mutex);
+            for (size_t index = 0; index < lease_pool->slots.size(); ++index) {
+                auto& slot = lease_pool->slots[index];
+                if (slot.in_use) continue;
+                auto lease = std::make_shared<Lease>();
+                slot.spare.clear();
+                slot.in_use = true;
+                slot.reusable = true;
+                lease->index = index;
+                lease->pool = lease_pool;
+                lease->dib.bitmap = std::exchange(bitmap, nullptr);
+                const auto* leased_pixels = pixels;
+                lease->dib.pixels = std::exchange(pixels, nullptr);
+                lease->dib.bytes = static_cast<size_t>(width) * height * 4;
+                width = height = 0;
+                lease_ready = false;
+                return std::shared_ptr<const uint8_t>(std::move(lease), leased_pixels);
+            }
+        } catch (const std::bad_alloc&) {
+            return {};
+        }
+        return {};
     }
 
     bool ensure_dib(HDC memory, int w, int h, HBITMAP& out_bm, uint8_t*& out_bits, int& out_w, int& out_h) {
@@ -312,7 +433,14 @@ struct PrintWindowBitmap {
 
     template<class CheckWindow>
     bool capture(HWND hwnd, const RECT& wr, int w, int h, bool prefer_legacy, const CheckWindow& check_window,
-                 std::string& backend, double& captured_s, PrintWindowTrace* trace) {
+                 std::string& backend, double& captured_s, PrintWindowTrace* trace, bool lease_enabled = false) {
+        lease_ready = false;
+        slot_reused = false;
+        if (lease_w != w || lease_h != h) {
+            invalidate_lease_cache();
+            lease_w = w;
+            lease_h = h;
+        }
         const auto dc_started = trace ? capture_detail::Clock::now() : capture_detail::Clock::time_point{};
         const HDC screen = GetDC(nullptr);
         if (!screen) return false;
@@ -321,6 +449,7 @@ struct PrintWindowBitmap {
         if (trace) trace->dc_ms = capture_detail::elapsed_ms(dc_started);
         if (!memory) return false;
 
+        if (lease_enabled) reuse_leased_dib(w, h);
         if (!ensure_dib(memory, w, h, bitmap, pixels, width, height)) {
             DeleteDC(memory);
             return false;
@@ -382,7 +511,7 @@ struct PrintWindowBitmap {
                         }
                     }
                     backend = "PrintWindow";
-                    DeleteDC(memory);
+                    lease_ready = DeleteDC(memory) && lease_enabled;
                     return true;
                 }
             }
@@ -411,7 +540,7 @@ struct PrintWindowBitmap {
             }
             SelectObject(memory, old);
         }
-        DeleteDC(memory);
+        lease_ready = DeleteDC(memory) && lease_enabled && ok;
         return ok;
     }
 
@@ -853,6 +982,7 @@ struct SingleWindowCapturer::Impl {
     bool low_latency_window = false;
     int max_edge = 1280;
     float jpeg_quality = 0.72f;
+    bool measure_density = false;
     uint32_t seq = 0;
     capture_detail::ImageHistory history;
     bool last_jpeg_turbo = false;
@@ -888,6 +1018,7 @@ void SingleWindowCapturer::set_target(HWND hwnd, bool low_latency_window) {
 }
 
 void SingleWindowCapturer::set_max_edge(int px) { impl_->max_edge = px < 0 ? 0 : px; }
+void SingleWindowCapturer::set_live_density(bool enabled) { impl_->measure_density = enabled; }
 void SingleWindowCapturer::set_jpeg_quality(float q) { impl_->jpeg_quality = std::clamp(q, 0.30f, 0.95f); }
 void SingleWindowCapturer::set_mask_provider(std::function<bool(HWND, std::vector<MaskRect>&, std::string&)> fn) {
     impl_->mask_provider = std::move(fn);
@@ -923,7 +1054,7 @@ bool SingleWindowCapturer::read_seq_watermark(const uint8_t* bgra, int w, int h,
 }
 
 bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, bool keep_bgra,
-                                        bool measure_for_test) {
+                                        bool measure_for_test, DibMode dib_mode) {
     out = {};
     const auto preflight_started = capture_detail::Clock::now();
     HWND hwnd = impl_->target;
@@ -989,6 +1120,11 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
     }
 
     const size_t raw_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+    const bool large_window = w >= 720 && h >= 720 && size_t(w) * h >= 1280u * 720u;
+    const bool request_dib = (dib_mode == DibMode::DirectLarge && large_window) ||
+                             (dib_mode == DibMode::AnySizeForTest && measure_for_test);
+    const bool lease_enabled = request_dib && keep_bgra && encode_jpeg && impl_->mask_provider &&
+        (impl_->max_edge <= 0 || std::max(w, h) <= impl_->max_edge);
     const auto pixels_started = capture_detail::Clock::now();
     double captured_s = 0.0;
     // Prefer PrintWindow first by default; allow explicit WGC-first benchmarking via
@@ -1007,7 +1143,7 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
         impl_->backend = "WGC";
     } else if (impl_->print_window.capture(hwnd, wr, w, h, impl_->low_latency_window, check_window,
                                            impl_->backend, captured_s,
-                                           measure_for_test ? &out.timing.print_window : nullptr)) {
+                                           measure_for_test ? &out.timing.print_window : nullptr, lease_enabled)) {
         raw = impl_->print_window.pixels;
     } else if (!prefer_wgc && impl_->wgc.read(hwnd, wr, impl_->raw_bgra, captured_s)) {
         if (impl_->raw_bgra.size() != raw_bytes) return privacy_hold();
@@ -1047,6 +1183,7 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
         out.timing.actual_source_s = captured_s;
     }
 
+    if (impl_->mask_provider) out.source_masks.emplace(masks);
     // Apply solid black privacy masks over all detected password fields (+4px safety margin).
     for (auto& m : masks) {
         const int x0 = std::clamp<int64_t>(int64_t(m.x) - 4, 0, w);
@@ -1075,7 +1212,31 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
         movable = &impl_->scaled_bgra;
         final_ptr = impl_->scaled_bgra.data();
     } else {
-        for (size_t i = 3; i < raw_bytes; i += 4) raw[i] = 255;
+        static const bool fast_frame = [] {
+            wchar_t value[2]{};
+            return !(GetEnvironmentVariableW(L"WPIN_LAB_FAST_FRAME", value, 2) == 1 && value[0] == L'0');
+        }();
+#if defined(_M_X64) || defined(__x86_64__)
+        if (fast_frame) {
+            const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+            size_t i = 0;
+            for (; i + 64 <= raw_bytes; i += 64) {
+                auto* p = reinterpret_cast<__m128i*>(raw + i);
+                _mm_storeu_si128(p + 0, _mm_or_si128(_mm_loadu_si128(p + 0), alpha_mask));
+                _mm_storeu_si128(p + 1, _mm_or_si128(_mm_loadu_si128(p + 1), alpha_mask));
+                _mm_storeu_si128(p + 2, _mm_or_si128(_mm_loadu_si128(p + 2), alpha_mask));
+                _mm_storeu_si128(p + 3, _mm_or_si128(_mm_loadu_si128(p + 3), alpha_mask));
+            }
+            for (; i + 16 <= raw_bytes; i += 16) {
+                auto* p = reinterpret_cast<__m128i*>(raw + i);
+                _mm_storeu_si128(p, _mm_or_si128(_mm_loadu_si128(p), alpha_mask));
+            }
+            for (i += 3; i < raw_bytes; i += 4) raw[i] = 255;
+        } else
+#endif
+        {
+            for (size_t i = 3; i < raw_bytes; i += 4) raw[i] = 255;
+        }
     }
 
     out.seq = ++impl_->seq;
@@ -1097,13 +1258,22 @@ bool SingleWindowCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, b
     out.password_masked = !out.password_masks.empty();
     out.capture_backend = impl_->backend;
 
-    impl_->history.prepare(out, final_ptr, encode_jpeg, impl_->jpeg_quality);
+    impl_->history.prepare(out, final_ptr, encode_jpeg, impl_->jpeg_quality, impl_->measure_density);
     if (!encode_jpeg || out.jpeg.empty()) {
         impl_->last_jpeg_turbo = false;
     } else if (!out.timing.jpeg_reused) {
         impl_->last_jpeg_turbo = g_last_bgra_jpeg_used_turbo;
     }
     out.timing.jpeg_turbo_applied = encode_jpeg && impl_->last_jpeg_turbo && !out.jpeg.empty();
+    if (lease_enabled && !movable && !using_wgc && !out.jpeg.empty()) {
+        out.timing.dib_allocation = 3; // copy fallback
+        if (auto dib = impl_->print_window.lease_pixels()) {
+            out.timing.dib_allocation = impl_->print_window.reused_slot() ? 2 : 1;
+            out.timing.dib_shared = true;
+            impl_->history.store_dib(out, std::move(dib));
+            return true;
+        }
+    }
     if (movable) impl_->history.store(out, *movable, keep_bgra);
     else impl_->history.store(out, final_ptr, keep_bgra);
     return true;

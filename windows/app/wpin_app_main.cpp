@@ -407,6 +407,7 @@ constexpr LiveModelOption kLiveModels[] = {
     {"Gemini Live", "gemini-live:gemini-live-1", "GEMINI_API_KEY"},
     {"Gemini Duplex", "gemini-duplex:gemini-live-duplex-1", "GEMINI_API_KEY"},
     {"OpenAI Realtime", "openai-realtime:gpt-realtime-2.1", "OPENAI_API_KEY"},
+    {"Qwen Realtime", "qwen-realtime:qwen3.8-omni-flash-realtime", "DASHSCOPE_API_KEY"},
 };
 
 bool share_selected(const AppState& s) {
@@ -461,42 +462,73 @@ double pct(std::vector<double> vals, double p) {
 
 void add_hit(AppState& s, Rect r, int id) { s.hits.push_back({r, id}); }
 
+// Exact macOS ConsolePressFeedback (Studio.swift): translucent tint fill, crisp rim,
+// and expanding capsule ripple (scale 0.38 -> 1.10, opacity 0.54 -> 0 over 0.23s).
+void draw_press_feedback(CommandList& cl, AppState& s, Rect r, float rad, int hit_id, Color tint) {
+    float down_t = 0.0f, ripple_p = 1.0f;
+    if (!s.anim.press_feedback(hit_id, down_t, ripple_p)) return;
+    if (down_t > 0.01f) {
+        cl.rect(r, rad, Color::rgba(tint.r, tint.g, tint.b, 0.14f * down_t), 1.0f,
+                Color::rgba(tint.r, tint.g, tint.b, 0.82f * down_t));
+    }
+    const float e = wpin::app::ease_out_cubic(ripple_p);
+    const float sc = 0.38f + (1.10f - 0.38f) * e;
+    const float op = 0.54f * (1.0f - e);
+    if (op > 0.01f) {
+        const float rw = r.w * sc;
+        const float rh = r.h * sc;
+        const Rect ring{r.x + (r.w - rw) * 0.5f, r.y + (r.h - rh) * 0.5f, rw, rh};
+        cl.push_clip(r);
+        cl.rect(ring, std::min(rad, rh * 0.5f), Color::rgba(0, 0, 0, 0), 1.6f,
+                Color::rgba(tint.r, tint.g, tint.b, op));
+        cl.pop_clip();
+    }
+}
+
 void draw_pill(CommandList& cl, AppState& s, const ThemePalette& p, Rect r, const char* label, bool active,
                int hit_id, bool danger = false) {
     const bool enabled = hit_id > 0;
     const bool hov = enabled && r.contains(s.hover.x, s.hover.y);
     const float ht = s.anim.hover_value(hit_id, hov);
-    const float po = s.anim.press_offset(hit_id);
-    if (po != 0.0f) r.y += po;
+    float down_t = 0.0f, ripple_p = 1.0f;
+    const bool pressing = enabled && s.anim.press_feedback(hit_id, down_t, ripple_p);
+    if (pressing && down_t > 0.01f) {
+        const float inset = 0.8f * down_t;
+        r = r.inset(inset, inset * 0.65f);
+        r.y += 0.6f * down_t;
+    }
     const float rad = std::min(10.0f, r.h * 0.5f);
+    const Color ink = danger ? p.danger : p.accentPrimary;
+    // Exact macOS SettingsButtonSurface (SettingsSurface.swift)
     if (active) {
-        Color top = danger ? Color::hex(p.dark ? 0xFB7185 : 0xE11D48) : Color::hex(p.dark ? 0x3B82F6 : 0x2563EB);
-        Color bot = danger ? Color::hex(p.dark ? 0xE11D48 : 0xBE123C) : Color::hex(p.dark ? 0x2563EB : 0x1D4ED8);
-        if (enabled && ht > 0.0f) {
-            top = wpin::app::color_lerp(top, danger ? Color::hex(0xF43F5E) : Color::hex(0x60A5FA), ht * 0.35f);
-            bot = wpin::app::color_lerp(bot, danger ? Color::hex(0xE11D48) : Color::hex(0x2563EB), ht * 0.35f);
-        }
+        Color top = danger ? Color::hex(p.dark ? 0xE04F6E : 0xD93657)
+                           : wpin::app::color_lerp(Color::hex(0x1072D8), Color::hex(0x137CE4), ht);
+        Color bot = danger ? Color::hex(p.dark ? 0xB52E4A : 0xAF2643) : Color::hex(0x095CB6);
         if (!enabled) { top.a *= 0.45f; bot.a *= 0.45f; }
-        else cl.shadow(r, rad, 4.0f + ht * 2.5f, Color::rgba(top.r, top.g, top.b, (p.dark ? 0.22f : 0.16f) + ht * 0.10f), 1.5f + ht * 0.5f);
-        cl.gradient_rect(r, rad, top, bot, 0.0f, Color::rgba(0, 0, 0, 0));
-        cl.text(r, label, 12.5f, Color::rgba(1, 1, 1, enabled ? 0.98f : 0.72f), 600, 1);
+        else cl.shadow(r, rad, 3.0f + ht * 2.0f, Color::hex(0x0B365A, p.dark ? 0.22f : 0.14f), 1.0f);
+        cl.gradient_rect(r, rad, top, bot, 0.8f, Color::rgba(1, 1, 1, ht > 0.05f ? 0.45f : 0.26f));
+        cl.text(r, label, 12.5f, Color::rgba(1, 1, 1, enabled ? 1.0f : 0.72f), 600, 1);
+        if (enabled) draw_press_feedback(cl, s, r, rad, hit_id, Color::rgba(1, 1, 1, 1));
     } else {
-        const Color base_fill = p.dark ? Color::hex(0x1E293B) : Color::hex(0xF1F5F9);
-        const Color hov_fill = p.dark ? Color::hex(0x283548) : Color::hex(0xE2E8F0);
-        Color fill = wpin::app::color_lerp(base_fill, hov_fill, ht);
-        Color border = wpin::app::color_lerp(p.cardBorder, p.accentPrimary, ht);
-        Color ink = danger ? p.danger : (p.dark ? Color::hex(0xE2E8F0) : Color::hex(0x334155));
-        if (!enabled) {
-            fill = Color::rgba(fill.r, fill.g, fill.b, 0.48f);
-            border.a *= 0.50f;
-            ink.a *= 0.42f;
+        const Color top = p.dark ? Color::hex(0x25354C, enabled ? 0.92f : 0.45f)
+                                 : Color::hex(0xFDFEFF, enabled ? 0.94f : 0.50f);
+        const Color bot = danger ? Color::hex(p.dark ? 0x56283F : 0xFFDFE7, enabled ? 0.92f : 0.45f)
+                                 : Color::hex(p.dark ? 0x153650 : 0xDDEDFF, enabled ? 0.92f : 0.48f);
+        const Color border = Color::rgba(ink.r, ink.g, ink.b, enabled ? (ht > 0.05f ? 0.45f : 0.16f) : 0.12f);
+        Color label_ink = ink;
+        if (!enabled) label_ink.a *= 0.46f;
+        if (enabled) cl.shadow(r, rad, 2.5f + ht * 1.5f, Color::hex(0x0B365A, p.dark ? 0.18f : 0.07f), 1.0f);
+        cl.gradient_rect(r, rad, top, bot, 0.8f, border);
+        if (enabled && ht > 0.01f) {
+            cl.rect(r, rad, Color::rgba(ink.r, ink.g, ink.b, 0.09f * ht));
         }
-        cl.rect(r, rad, fill, 1.0f + ht * 0.25f, border);
-        cl.text(r, label, 12.5f, ink, 550, 1);
+        cl.text(r, label, 12.5f, label_ink, 550, 1);
+        if (enabled) draw_press_feedback(cl, s, r, rad, hit_id, Color::hex(0x0899FC));
     }
     if (enabled) add_hit(s, r, hit_id);
 }
 
+// Exact macOS CanopySwitch (Components.swift): compact capsule tinted with primary blue.
 void draw_toggle(CommandList& cl, AppState& s, const ThemePalette& p, Rect row, const char* label, bool on, int hit_id) {
     const bool enabled = hit_id > 0;
     const bool hov = enabled && row.contains(s.hover.x, s.hover.y);
@@ -504,28 +536,19 @@ void draw_toggle(CommandList& cl, AppState& s, const ThemePalette& p, Rect row, 
     const float kt = s.anim.toggle_value(hit_id, on);
     Color ink = p.textPrimary;
     if (!enabled) ink.a *= 0.46f;
-    cl.text({row.x, row.y, row.w - 54.0f, row.h}, label, 13.0f, ink, 550, 0);
-    const Rect sw{row.x + row.w - 44.0f, row.y + (row.h - 24.0f) * 0.5f, 44.0f, 24.0f};
-    const Color off_track = p.dark ? Color::hex(0x334155, enabled ? 1.0f : 0.45f)
-                                   : Color::hex(0xCBD5E1, enabled ? 1.0f : 0.45f);
-    Color on_top = Color::hex(p.dark ? 0x3B82F6 : 0x2563EB);
-    Color on_bot = Color::hex(p.dark ? 0x2563EB : 0x1D4ED8);
-    if (!enabled) { on_top.a *= 0.45f; on_bot.a *= 0.45f; }
-    if (kt > 0.01f && kt < 0.99f) {
-        cl.gradient_rect(sw, 12.0f, wpin::app::color_lerp(off_track, on_top, kt),
-                         wpin::app::color_lerp(off_track, on_bot, kt));
-    } else if (kt >= 0.99f) {
-        cl.gradient_rect(sw, 12.0f, on_top, on_bot);
-    } else {
-        cl.rect(sw, 12.0f, off_track);
-    }
+    cl.text({row.x, row.y, row.w - 46.0f, row.h}, label, 13.0f, ink, 550, 0);
+    const Rect sw{row.x + row.w - 38.0f, row.y + (row.h - 22.0f) * 0.5f, 38.0f, 22.0f};
+    const Color off_track = p.dark ? Color::rgba(1, 1, 1, enabled ? 0.16f : 0.08f)
+                                   : Color::hex(0x132E4A, enabled ? 0.12f : 0.06f);
+    Color on_track = Color::hex(0x1072D8, enabled ? 1.0f : 0.45f);
+    cl.rect(sw, 11.0f, wpin::app::color_lerp(off_track, on_track, kt));
     if (enabled && ht > 0.01f) {
-        cl.rect({sw.x - 1.5f, sw.y - 1.5f, sw.w + 3.0f, sw.h + 3.0f}, 13.5f, Color::rgba(0, 0, 0, 0),
-                1.2f, Color::rgba(p.accentPrimary.r, p.accentPrimary.g, p.accentPrimary.b, 0.35f * ht));
+        cl.rect({sw.x - 1.5f, sw.y - 1.5f, sw.w + 3.0f, sw.h + 3.0f}, 12.5f, Color::rgba(0, 0, 0, 0),
+                1.0f, Color::rgba(p.accentSecondary.r, p.accentSecondary.g, p.accentSecondary.b, 0.45f * ht));
     }
-    const float kx = wpin::app::anim_lerp(sw.x + 12.0f, sw.x + 32.0f, kt);
-    cl.circle(kx, sw.y + 13.0f, 9.0f, Color::rgba(0, 0, 0, enabled ? 0.14f : 0.06f));
-    cl.circle(kx, sw.y + 12.0f, 9.0f + ht * 0.45f, Color::rgba(1, 1, 1, enabled ? 1.0f : 0.72f));
+    const float kx = wpin::app::anim_lerp(sw.x + 11.0f, sw.x + 27.0f, kt);
+    cl.circle(kx, sw.y + 12.0f, 9.0f, Color::rgba(0, 0, 0, enabled ? 0.20f : 0.06f));
+    cl.circle(kx, sw.y + 11.0f, 8.8f, Color::rgba(1, 1, 1, enabled ? 1.0f : 0.72f));
     if (enabled) add_hit(s, row, hit_id);
 }
 
@@ -594,11 +617,11 @@ void build_pointer_overlay(AppState& s, CommandList& cl, float w, float h, bool 
     (void)w; (void)h;
     if (clear_transparent) cl.clear(Color::rgba(0, 0, 0, 0));
     if (!s.show_pointer) return;
-    const Color primary = Color::hex(0x36D7FF, 1.0f);
-    const Color secondary = Color::hex(0x9D5CFF, 1.0f);
+    const Color primary = Color::hex(0x5AE6FE, 1.0f);
+    const Color secondary = Color::hex(0x2977F2, 1.0f);
     if (s.show_trail && s.trail.size() >= 2) {
         std::vector<TrailSample> samples(s.trail.begin(), s.trail.end());
-        cl.comet_trail(samples, Color::hex(0x36D7FF, 0.85f), Color::hex(0xA86BFF, 0.0f));
+        cl.comet_trail(samples, Color::hex(0x50EEFF, 0.92f), Color::hex(0x008DFF, 0.0f));
     }
     if (s.show_sparkles && !s.sparks.empty()) {
         cl.sparkles(s.sparks);
@@ -949,7 +972,7 @@ int run_self_test(const std::wstring& out_dir_w) {
     Surface ov;
     ov.init(nullptr, 680, 320, false, false, true);
     CommandList pcl;
-    pcl.gradient_rect({0, 0, 680, 320}, 0, Color::hex(0x0B1020), Color::hex(0x16203C));
+    pcl.gradient_rect({0, 0, 680, 320}, 0, Color::hex(0x040E27), Color::hex(0x0E4483));
     // Hero motion trail + active AzurePointer with click ring & sparkles
     s.show_pointer = true; s.show_trail = true; s.show_sparkles = true;
     s.ptr_x = 470; s.ptr_y = 82; s.ptr_click = true; s.ptr_pulse = 0.25f;
@@ -991,7 +1014,7 @@ int run_self_test(const std::wstring& out_dir_w) {
         Surface fx;
         fx.init(nullptr, 640, 260, false, false, true);
         CommandList fcl;
-        fcl.gradient_rect({0, 0, 640, 260}, 0, Color::hex(0x0B1020), Color::hex(0x16203C));
+        fcl.gradient_rect({0, 0, 640, 260}, 0, Color::hex(0x040E27), Color::hex(0x0E4483));
         fcl.click_spark(180, 140, 0.16f, 2, SparkLevel::Full, false);
         fcl.click_spark(460, 140, 0.10f, 5, SparkLevel::Subtle, false);
         fcl.text({20, 20, 300, 24}, "光环与碎光 (Full)", 13, Color::rgba(0.95f, 0.98f, 1.0f, 1.0f), 600, 1);

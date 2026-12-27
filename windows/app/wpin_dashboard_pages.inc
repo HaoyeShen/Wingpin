@@ -33,8 +33,16 @@ std::vector<int> dashboard_history_matches(const AppState& s) {
 }
 
 void dashboard_page_card(CommandList& cl, const ThemePalette& p, Rect r) {
-    cl.shadow(r, 14, 6.0f, p.shadow, 2.0f);
-    cl.rect(r, 14, p.cardFill, 1, p.cardBorder);
+    // Matches macOS SettingsGlass (row: false) backing + translucent glass gradient + inner rim.
+    const float radius = 15.0f;
+    cl.shadow(r, radius, 12.0f, p.dark ? Color::rgba(0, 0, 0, 0.22f) : Color::hex(0x234990, 0.13f), 3.0f);
+    cl.rect(r, radius, p.dark ? Color::hex(0x07152D, 0.32f) : Color::rgba(1, 1, 1, 0.22f));
+    const Color g_top = Color::rgba(1, 1, 1, p.dark ? 0.21f : 0.84f);
+    const Color g_bot = Color::rgba(1, 1, 1, p.dark ? 0.06f : 0.40f);
+    const Color rim = Color::rgba(1, 1, 1, p.dark ? 0.36f : 0.88f);
+    cl.gradient_rect(r, radius, g_top, g_bot, 1.0f, rim);
+    cl.line({r.x + radius, r.y + 1.2f}, {r.x + r.w - radius, r.y + 1.2f}, 1.0f,
+            Color::rgba(1, 1, 1, p.dark ? 0.16f : 0.43f));
 }
 
 Color dashboard_page_accent(const ThemePalette& p) {
@@ -42,12 +50,14 @@ Color dashboard_page_accent(const ThemePalette& p) {
 }
 
 void dashboard_icon(CommandList& cl, float x, float y, const char* glyph, Color color) {
-    cl.text({x, y, 22, 22}, glyph, 15, color, 600, 1);
+    cl.rect({x - 1.0f, y - 1.0f, 24.0f, 24.0f}, 7.0f, Color::rgba(color.r, color.g, color.b, 0.13f),
+            0.8f, Color::rgba(color.r, color.g, color.b, 0.22f));
+    cl.text({x, y, 22, 22}, glyph, 13.5f, color, 650, 1);
 }
 
 void dashboard_card_heading(CommandList& cl, const ThemePalette& p, Rect r, const char* glyph, const char* title) {
     dashboard_icon(cl, r.x + 11, r.y + 11, glyph, dashboard_page_accent(p));
-    cl.text({r.x + 40, r.y + 8, r.w - 51, 28}, title, 15, p.textPrimary, 650);
+    cl.text({r.x + 42, r.y + 8, r.w - 53, 28}, title, 14.5f, p.textPrimary, 650);
 }
 
 void dashboard_state(CommandList& cl, Rect r, const char* label, Color color) {
@@ -345,14 +355,21 @@ void draw_dashboard_models(AppState& s, CommandList& cl, const ThemePalette& p, 
         const auto accent = dashboard_page_accent(p);
         const auto& key = s.task_keys[i];
         const bool configured = key.stored || key.available_in_environment;
-        cl.shadow(r, 12, 4.0f, p.shadow, 1.5f);
-        cl.rect(r, 12, selected ? (p.dark ? Color::hex(0x1B2B4A) : Color::hex(0xEFF6FF))
-                                : (hov ? p.glassFillHover : p.cardFill),
-                selected ? 1.5f : 1.0f, selected ? accent : p.cardBorder);
+        const Color sel_fill = p.dark ? Color::hex(0x88D9FF, 0.14f) : Color::hex(0x2163B3, 0.14f);
+        cl.shadow(r, 14, selected ? 9.0f : 5.0f,
+                  selected ? Color::rgba(accent.r, accent.g, accent.b, p.dark ? 0.22f : 0.15f) : p.shadow,
+                  selected ? 2.5f : 1.5f);
+        cl.rect(r, 14, selected ? sel_fill : (hov ? p.glassFillHover : p.cardFill),
+                selected ? 1.4f : 1.0f,
+                selected ? (p.dark ? Color::hex(0x86EDFF, 0.72f) : Color::hex(0x0F66C1, 0.72f)) : p.cardBorder);
+        cl.line({r.x + 12.0f, r.y + 1.0f}, {r.x + r.w - 12.0f, r.y + 1.0f}, 0.85f,
+                Color::rgba(1.0f, 1.0f, 1.0f, p.dark ? (selected ? 0.20f : 0.10f) : 0.72f));
         cl.text({r.x + 12, r.y + 4, r.w - (selected ? 38 : 20), 22}, kProviderNames[i], 13.5f, p.textPrimary, 650);
         if (selected) {
             cl.circle(r.x + r.w - 17, r.y + 15, 7.5f, accent);
-            cl.text({r.x + r.w - 25, r.y + 7, 16, 16}, "✓", 9.5f, Color::hex(0xFFFFFF), 700, 1);
+            const Color ck = Color::hex(p.dark ? 0x07152D : 0xFFFFFF);
+            cl.line({r.x + r.w - 20.5f, r.y + 15.0f}, {r.x + r.w - 18.0f, r.y + 17.5f}, 1.5f, ck);
+            cl.line({r.x + r.w - 18.0f, r.y + 17.5f}, {r.x + r.w - 13.8f, r.y + 12.8f}, 1.5f, ck);
         }
         const char* state = configured ? tr(L, "密钥已配置", "Key configured")
             : kProviderEnv[i][0] ? tr(L, "待配置密钥", "Key needed")
@@ -471,10 +488,17 @@ void draw_dashboard_permissions(AppState& s, CommandList& cl, const ThemePalette
         cl.bgra_image({image.x + (image.w - image_w) * 0.5f, image.y + (image.h - image_h) * 0.5f,
                        image_w, image_h}, snap.last_preview_bgra.data(), snap.width, snap.height, 6, snap.last_seq);
     } else {
-        cl.text(image, snap.privacy_held ? tr(L, "隐私保护已暂停画面", "Preview held for privacy")
-                     : snap.connected ? tr(L, "等待画面", "Waiting for frames")
-                                      : tr(L, "连接窗口后显示预览", "Preview appears after connecting"),
-                12, p.textSecondary, 500, 1);
+        if (snap.privacy_held) {
+            std::string hold_text = tr(L, "隐私保护已暂停画面", "Preview held for privacy");
+            if (!snap.hold_reason.empty()) {
+                hold_text += "\n" + snap.hold_reason;
+            }
+            cl.text(image, hold_text, 12, p.warning, 500, 1, true);
+        } else {
+            cl.text(image, snap.connected ? tr(L, "等待画面", "Waiting for frames")
+                                          : tr(L, "连接窗口后显示预览", "Preview appears after connecting"),
+                    12, p.textSecondary, 500, 1);
+        }
     }
 
     if (s.display_scope) {

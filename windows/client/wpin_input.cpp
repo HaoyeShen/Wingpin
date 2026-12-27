@@ -744,6 +744,16 @@ InputReceipt WindowExecutor::execute_key(const std::string& combo, InputMode mod
         return {true, false, "send_input", "drive key sent"};
     }
 
+    const auto is_modifier = [](WORD vk) {
+        return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+               vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+               vk == VK_LWIN || vk == VK_RWIN;
+    };
+    if (keys.size() > 1 && std::any_of(keys.begin(), keys.end(), is_modifier)) {
+        // PostMessageW(WM_KEYDOWN, VK_CONTROL) does not update thread keyboard state,
+        // so browsers like Chrome interpret the following key (e.g. 'a' or 'l') as plain text.
+        return {false, false, "none", "modifier_combo_requires_drive"};
+    }
     for (WORD vk : keys) {
         const bool stopped = arbiter_ && arbiter_->is_stopped();
         if (stopped || !current_target() || !PostMessageW(target_, WM_KEYDOWN, vk, 1)) {

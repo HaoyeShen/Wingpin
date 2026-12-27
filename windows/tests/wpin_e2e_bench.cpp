@@ -151,6 +151,7 @@ struct ScreenFixture {
         const auto exe = ecu::win::executable_dir() / L"wpin_fixture.exe";
         auto command = L"\"" + exe.native() + L"\" --state \"" + state.native() +
                        L"\" --cmd \"" + commands.native() + L"\"";
+        if (std::wstring_view(name) == L"latency") command += L" --latency-physical";
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         PROCESS_INFORMATION info{};
@@ -702,14 +703,15 @@ MovieEffectsProbe inspect_movie_effects(const fs::path& path, int tip_x, int tip
             return hits;
         };
         const auto cyan = [](int b, int g, int r) { return b > r + 17 && g > r + 13 && b > 75; };
-        const auto purple = [](int b, int g, int r) { return b > g + 13 && r > g + 8 && b > 80; };
+        // The current click artwork is ice blue. Probe away from both the pointer
+        // body and horizontal trail, outside the animation bar of the fixture.
+        const auto bloom = [](int b, int g, int r) { return b > r + 38 && g > r + 19 && b > 132; };
         const auto light = [](int b, int g, int r) { return std::max({b, g, r}) > 37; };
-        // This is the upper-right purple spark. The expanding click ring is cyan.
-        const int spark_pixels = scan({tip_x + 1, tip_y - 19, tip_x + 14, tip_y - 6}, purple);
+        const int spark_pixels = scan({tip_x - 44, tip_y - 38, tip_x - 13, tip_y - 17}, bloom);
         probe.sparkle_pixels = std::max(probe.sparkle_pixels, spark_pixels);
         if (spark_pixels >= 2) {
             // Require the trail far behind the clicked hotspot in the same decoded frame.
-            probe.trail_pixels = std::max(probe.trail_pixels, scan({tip_x - 94, tip_y - 7, tip_x - 41, tip_y + 8}, cyan));
+            probe.trail_pixels = std::max(probe.trail_pixels, scan({tip_x - 106, tip_y - 6, tip_x - 74, tip_y + 7}, cyan));
         }
         if (scan({mask.x - 18, tip_y - 3, mask.x - 5, tip_y + 20}, cyan) >= 3) {
             ++probe.protected_overlap_frames;
@@ -898,6 +900,71 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const bool done_3_3 = run_3step(first_3step_ms, dummy);
     rep["task_done_3_of_3"] = done_3_3;
 
+    const bool dib_checks_enabled = ecu::win::environment("WPIN_DIRECT_DIB") != "0" &&
+                                    _stricmp(ecu::win::environment("WPIN_CAPTURE_BACKEND").c_str(), "wgc") != 0;
+    rep["dib_checks_enabled"] = dib_checks_enabled;
+    bool dib_checks_passed = true;
+    const auto compare_dib_capture = [&](bool secret) {
+        if (!dib_checks_enabled) return;
+        SingleWindowCapturer reference, experiment;
+        for (auto* test : {&reference, &experiment}) {
+            test->set_target(target, false);
+            test->set_max_edge(1280);
+            test->set_jpeg_quality(.72f);
+            test->set_mask_provider(find_password_masks);
+        }
+        const auto capture = [&](CapturedFrame& frame) {
+            return experiment.capture_frame(frame, true, true, true, SingleWindowCapturer::DibMode::AnySizeForTest);
+        };
+        int accepted = 0, tried = 0, mismatch = 0;
+        for (int i = 0; i < 96 && accepted < 4; ++i) {
+            CapturedFrame before, shared, after;
+            if (!reference.capture_frame(before, true, true, true) || !capture(shared) ||
+                !reference.capture_frame(after, true, true, true)) continue;
+            if (before.password_masked != secret || after.password_masked != secret ||
+                before.bgra != after.bgra || before.jpeg != after.jpeg) continue;
+            ++tried;
+            if (!shared.timing.dib_shared || !shared.dib_bgra || !shared.bgra.empty() ||
+                before.width != shared.width || before.height != shared.height || shared.password_masked != secret ||
+                before.bgra.size() != size_t(shared.width) * shared.height * 4 ||
+                memcmp(before.bgra.data(), shared.dib_bgra.get(), before.bgra.size()) ||
+                before.jpeg != shared.jpeg || before.jpeg.empty()) ++mismatch;
+            else ++accepted;
+        }
+        rep[secret ? "jpeg_masked_compares" : "jpeg_static_compares"] = tried;
+        rep[secret ? "jpeg_masked_mismatch" : "jpeg_static_mismatch"] = mismatch;
+        CapturedFrame a, b, fallback, scaled;
+        bool stable = capture(a) && a.dib_bgra;
+        if (stable) {
+            std::vector<uint8_t> old(a.dib_bgra.get(), a.dib_bgra.get() + size_t(a.width) * a.height * 4);
+            stable = capture(b) && b.dib_bgra && b.dib_bgra != a.dib_bgra &&
+                     capture(fallback) && !fallback.dib_bgra && !fallback.bgra.empty() &&
+                     fallback.timing.dib_allocation == 3 && !fallback.timing.dib_shared &&
+                     !fallback.jpeg.empty() && fallback.password_masked == secret;
+            experiment.set_max_edge(300);
+            stable = stable && capture(scaled) && !scaled.dib_bgra && !scaled.bgra.empty() &&
+                     scaled.width <= 300 && scaled.height <= 300 && scaled.password_masked == secret;
+            experiment.release_capture_resources();
+            stable = stable && !memcmp(old.data(), a.dib_bgra.get(), old.size());
+            std::thread release([a = std::move(a), b = std::move(b)]() mutable {
+                a.dib_bgra.reset();
+                b.dib_bgra.reset();
+            });
+            release.join();
+            experiment.set_max_edge(1280);
+            CapturedFrame p, q, r;
+            stable = stable && capture(p) && p.dib_bgra && p.timing.dib_allocation == 1 &&
+                     p.password_masked == secret && capture(q) && q.dib_bgra && q.password_masked == secret;
+            const auto* addr = p.dib_bgra.get();
+            std::thread last_ref([owner = std::move(p.dib_bgra)]() mutable { owner.reset(); });
+            last_ref.join();
+            stable = stable && capture(r) && r.dib_bgra && r.timing.dib_allocation == 2 &&
+                     r.dib_bgra.get() == addr && r.password_masked == secret;
+        }
+        rep[secret ? "leased_masked_stable" : "leased_normal_stable"] = stable;
+        dib_checks_passed &= stable && accepted >= 4 && mismatch == 0;
+    };
+    compare_dib_capture(false);
     // 3. Password mask black-box & control-table redaction test
     write_cmd(cmd_file, "secret_on:1");
     wait_for(2000, [&] {
@@ -910,6 +977,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const bool mask_found = find_password_masks(target, masks, mask_err) && !masks.empty();
     CapturedFrame secret_frame;
     const bool cap_secret_ok = cap.capture_frame(secret_frame, false, true);
+    compare_dib_capture(true);
+    if (dib_checks_enabled) rep["dib_checks_passed"] = dib_checks_passed;
     bool center_black = false;
     if (mask_found && cap_secret_ok && !secret_frame.bgra.empty()) {
         const auto& m = masks.front();
@@ -1148,7 +1217,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                                               std::to_string(control.y + control.h / 2);
                             visual_fixture_move = sess.visual_step_for_test(move, move_detail) &&
                                                   wait_for(1000, [&] { return visual_pointer_moved.load(); });
-                            rep["webrtc_move_status"] = move_detail;
+                            rep[sess.direct_visual_for_test() ? "jpeg_move_status" : "webrtc_move_status"] = move_detail;
                         }
                         break;
                     }
@@ -1181,14 +1250,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     rep["live_stop_ok"] = live_stopped;
     rep["live_revoked_on_target_loss"] = live_revoked_on_target_loss;
     rep["webrtc_built"] = ClientSession::realtime_visual_available();
-    rep["webrtc_h264_verified"] = visual_verified;
-    rep["webrtc_hub_fixture_action"] = visual_fixture_action;
-    rep["webrtc_hub_fixture_move"] = visual_fixture_move;
-    rep["webrtc_state_stopped"] = visual_stopped;
-    rep["webrtc_verified_frames"] = static_cast<int64_t>(visual_frames);
-    rep["webrtc_first_verified_frame_ms"] = visual_first_frame_ms;
-    rep["webrtc_action_receipt_ms"] = visual_action_ms;
-    if (!visual_detail.empty()) rep["webrtc_status"] = visual_detail;
+    const std::string visual_prefix = sess.direct_visual_for_test() ? "jpeg_" : "webrtc_";
+    rep["visual_transport"] = sess.direct_visual_for_test() ? "jpeg" : "webrtc";
+    rep["webrtc_h264_verified"] = !sess.direct_visual_for_test() && visual_verified;
+    rep["jpeg_direct_verified"] = sess.direct_visual_for_test() && visual_verified;
+    rep[visual_prefix + "hub_fixture_action"] = visual_fixture_action;
+    rep[visual_prefix + "hub_fixture_move"] = visual_fixture_move;
+    rep[visual_prefix + "state_stopped"] = visual_stopped;
+    rep[visual_prefix + "verified_frames"] = static_cast<int64_t>(visual_frames);
+    rep[visual_prefix + "first_verified_frame_ms"] = visual_first_frame_ms;
+    rep[visual_prefix + "action_receipt_ms"] = visual_action_ms;
+    if (!visual_detail.empty()) rep[visual_prefix + "status"] = visual_detail;
     rep["hub_session_connected"] = sess_conn;
     rep["hub_session_frame_received"] = sess_frame;
     if (!sess_err.empty()) rep["hub_session_error"] = sess_err;
@@ -1232,8 +1304,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             const auto trail_burst = [&] {
                 // Queue the synthetic path together so coarse Sleep ticks do not age
                 // its distant samples out before the clicked frame reaches the recorder.
-                for (int i = 12; i > 0; --i) pointer_at(tip_x - i * 10, false);
-                pointer_at(tip_x, true);
+                const auto omit = ecu::win::environment("WPIN_BENCH_OMIT_EFFECT");
+                if (omit != "trail")
+                    for (int i = 12; i > 0; --i) pointer_at(tip_x - i * 10, false);
+                pointer_at(tip_x, omit != "spark");
             };
             trail_burst();
             Sleep(450);
@@ -1337,6 +1411,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         (session_password_pixels_black && session_password_cleared && emergency_stop_paused &&
          (!require_legacy_backend || (is_legacy_low_latency_capture(session_capture) &&
                                       secret_frame.capture_backend == "PrintWindow-Legacy")));
-    return legacy && realtime && movie_effects && low_latency_checks ? 0 : 1;
+    return legacy && realtime && movie_effects && low_latency_checks && dib_checks_passed ? 0 : 1;
 }
 #endif

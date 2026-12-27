@@ -18,6 +18,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <timeapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -32,11 +33,29 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 namespace fs = std::filesystem;
 
 namespace wpin::client {
 namespace {
+
+// Scope the timer request to the live single-window capture worker. Do not
+// change process-wide power policy or request a sub-millisecond system timer.
+bool use_window_tuning() {
+    wchar_t value[2]{};
+    return !(GetEnvironmentVariableW(L"WPIN_R28_WINDOW_TIMING", value, 2) == 1 && value[0] == L'1');
+}
+
+class WindowTimer {
+public:
+    explicit WindowTimer(bool enabled) : active_(enabled && timeBeginPeriod(1) == TIMERR_NOERROR) {}
+    WindowTimer(const WindowTimer&) = delete;
+    WindowTimer& operator=(const WindowTimer&) = delete;
+    ~WindowTimer() { if (active_) timeEndPeriod(1); }
+private:
+    bool active_;
+};
 
 double steady_s(std::chrono::steady_clock::time_point at = std::chrono::steady_clock::now()) {
     return std::chrono::duration<double>(at.time_since_epoch()).count();
@@ -154,10 +173,29 @@ struct ClientSession::Impl {
     std::string hold_reason;
     std::string status = "未连接";
     uint32_t last_seq = 0;
+    uint32_t rejected_encoded_seq_for_test = 0;
+    bool edge_before_verify = false;
+    std::function<void(uint32_t)> frame_edge;
+    void notify_frame_edge_for_test(uint32_t seq, bool before_verify) {
+        if (!cfg.record_frame_backend_for_test) return;
+        std::function<void(uint32_t)> callback;
+        {
+            std::lock_guard lock(mu);
+            // The normal transition needs an empty pipeline. The deliberate race
+            // is injected after encoding and before validating this specific frame.
+            if (!frame_edge || edge_before_verify != before_verify || (!before_verify && last_seq != seq)) return;
+            callback = std::exchange(frame_edge, {});
+        }
+        callback(seq);
+    }
     int last_w = 0, last_h = 0;
     double last_capture_ms = 0.0;
     double last_action_ms = 0.0;
     std::string capture_backend = "PrintWindow";
+    const bool lease_enabled = ecu::win::environment("WPIN_DIRECT_DIB") != "0";
+    const bool lab_bg_dib = ecu::win::environment("WPIN_LAB_BG_DIB") != "0";
+    const bool lab_bg_timer = ecu::win::environment("WPIN_LAB_BG_TIMER") != "0";
+    std::shared_ptr<const uint8_t> preview_dib;
     std::vector<uint8_t> preview_bgra;
     struct FrameMapping {
         uint32_t seq;
@@ -187,7 +225,7 @@ struct ClientSession::Impl {
     uint64_t live_serial = 0;
     LiveAudio live_audio;
     uint64_t live_devices = 0;
-    ULONGLONG live_begin = 0;
+    ULONGLONG live_begin = 0, live_last_image = 0;
     ULONGLONG live_send_wait = 0;
     std::string live_sent_id;
     enum class FrameRequest { none, immediate, after_posted_input };
@@ -529,6 +567,7 @@ struct ClientSession::Impl {
             auto start = ecu::json::Value::object();
             start["provider"] = requested->options.provider;
             start["speak"] = requested->options.speak;
+            start["allow_control"] = requested->options.allow_control;
             start["live_id"] = requested->id;
             if (!send_env("live.start", std::move(start))) {
                 revoke_live_locked("无法连接实时协作服务。");
@@ -584,13 +623,16 @@ struct ClientSession::Impl {
             } else {
                 capturer.set_max_edge(cfg.max_edge);
                 capturer.set_jpeg_quality(cfg.jpeg_quality);
+                static const bool density = ecu::win::environment("WPIN_LAB_DENSITY") == "1";
+                capturer.set_live_density(density && live && live->on);
             }
         }
-        bool realtime = false;
+        bool realtime = false, bypass = false;
 #ifdef WPIN_HAS_RTC
         {
             std::lock_guard lock(mu);
             realtime = !visual_epoch.empty();
+            bypass = realtime && direct_visual;
             if (realtime && visual_epoch != visual_worker_epoch) return FrameResult::unavailable;
         }
 #endif
@@ -617,8 +659,10 @@ struct ClientSession::Impl {
                 } else ok = true;
             }
         } else {
+            using DibMode = SingleWindowCapturer::DibMode;
+            const auto mode = ((bypass || (!realtime && lab_bg_dib)) && lease_enabled) ? DibMode::DirectLarge : DibMode::Copy;
             ok = target_is_available() &&
-                 capturer.capture_frame(f, !realtime, true, cfg.record_frame_backend_for_test) &&
+                 capturer.capture_frame(f, !realtime || bypass, true, cfg.record_frame_backend_for_test, mode) &&
                  target_is_available();
         }
         if (measure_display) {
@@ -629,7 +673,11 @@ struct ClientSession::Impl {
         const auto t1 = std::chrono::steady_clock::now();
         const double cap_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 #ifdef WPIN_HAS_LOW_LATENCY_SOFTWARE_CODECS
-        f.timing.prefer_software_codecs = !display && realtime && cfg.low_latency_window;
+        // Keep legacy selection and the MF fallback. Extend x264 only to
+        // ordinary small windows where the new path has been measured.
+        const bool small = f.width > 0 && f.height > 0 && f.width <= 480 && f.height <= 320;
+        f.timing.prefer_software_codecs = !display && realtime &&
+            (cfg.low_latency_window || (small && use_window_tuning()));
 #endif
         if (cfg.record_frame_backend_for_test) {
             f.timing.source_started_s = steady_s(t0);
@@ -664,6 +712,7 @@ struct ClientSession::Impl {
                 state_changed = hold_reason != reason;
                 hold_reason = reason;
                 preview_bgra.clear();
+                preview_dib.reset();
                 sent_frames.clear();
                 if (live) revoke_live_locked("隐私保护已暂停实时协作。");
 #ifdef WPIN_HAS_RTC
@@ -690,18 +739,28 @@ struct ClientSession::Impl {
             if (display_input_blocked) sent_frames.clear();
             last_capture_ms = cap_ms;
             capture_backend = f.capture_backend;
-            last_seq = f.seq;
-            last_w = f.width;
-            last_h = f.height;
-            if (realtime) preview_bgra = f.bgra;
-            else preview_bgra = std::move(f.bgra);
+            if (!f.dib_bgra) {
+                preview_dib.reset();
+                last_seq = f.seq;
+                last_w = f.width;
+                last_h = f.height;
+                if (realtime && !bypass) preview_bgra = f.bgra;
+                else preview_bgra = std::move(f.bgra);
+            }
         }
         const auto result = f.changed ? FrameResult::changed : FrameResult::unchanged;
 #ifdef WPIN_HAS_RTC
         if (realtime) {
             if (!running.load() || !connected.load() || paused.load() || !target_is_available())
                 return FrameResult::unavailable;
-            visual_media.submit(std::move(f));
+            if (bypass) {
+                if (!publish_visual(visual_worker_epoch, &f)) {
+                    if (lease_enabled) capturer.release_capture_resources();
+                    return FrameResult::unavailable;
+                }
+            } else {
+                visual_media.submit(std::move(f));
+            }
             return result;
         }
         if (visual_transport_held) {
@@ -715,21 +774,92 @@ struct ClientSession::Impl {
             send_env("client.state", std::move(st));
             force = true;
         }
+        // Supply a recent, fully rechecked frame even for a static window.
+        // The cloud sender independently applies its per-provider cadence.
+        {
+            std::lock_guard lock(mu);
+            if (live && live->on && !display) {
+                const auto tick = GetTickCount64();
+                if (tick - live_last_image >= 400) force = true;
+                if (force || f.changed) live_last_image = tick;
+            } else live_last_image = 0;
+        }
         if (force || f.changed || display_gate_changed) {
-            if (!send_captured_frame(f)) return FrameResult::unavailable;
+            if (!send_captured_frame(f)) {
+                if (lease_enabled && f.dib_bgra) capturer.release_capture_resources();
+                return FrameResult::unavailable;
+            }
             pending_forced_frame.store(false);
         }
         return result;
     }
 
+    bool window_masks_current(const RECT& original, const std::vector<MaskRect>& expected) const {
+        auto same_target = [&] {
+            RECT bounds{};
+            return !display && target_is_available() && GetWindowRect(target, &bounds) &&
+                   EqualRect(&original, &bounds);
+        };
+        std::vector<MaskRect> current;
+        std::string detail;
+        if (!same_target() || !find_password_masks(target, current, detail) || !same_target() ||
+            current.size() != expected.size()) return false;
+        auto key = [](const MaskRect& r) { return std::tie(r.x, r.y, r.w, r.h); };
+        std::sort(current.begin(), current.end(), [&](const auto& a, const auto& b) { return key(a) < key(b); });
+        return std::equal(current.begin(), current.end(), expected.begin(),
+                          [&](const auto& a, const auto& b) { return key(a) == key(b); });
+    }
+
+    void reject_encoded_window(uint32_t seq) {
+        {
+            std::lock_guard lock(mu);
+            if (cfg.record_frame_backend_for_test) rejected_encoded_seq_for_test = seq;
+            hold_reason = "post_encode_privacy_changed";
+            preview_bgra.clear();
+            preview_dib.reset();
+            sent_frames.clear();
+            if (live) revoke_live_locked("隐私保护已暂停实时协作。");
+#ifdef WPIN_HAS_RTC
+            if (!visual_epoch.empty()) invalidate_visual_locked("隐私保护已暂停实时视觉。");
+#endif
+        }
+        auto st = ecu::json::Value::object();
+        st["frames_held"] = "post_encode_privacy_changed";
+        st["drive_consent"] = false;
+        send_env("client.state", std::move(st));
+        request_frame();
+    }
+
     bool send_captured_frame(const CapturedFrame& f) {
-        if (f.jpeg.empty()) return false;
+        if (f.privacy_held || !f.hold_reason.empty() || f.jpeg.empty()) return false;
+        double send_check_ms = 0;
         // Send metadata first so Hub matches dims + changed_rect + display geometry to seq.
         ecu::json::Value meta = ecu::json::Value::object();
         meta["seq"] = static_cast<int64_t>(f.seq);
         meta["width"] = f.width;
         meta["height"] = f.height;
         meta["captured"] = f.captured_s;
+        // Only the guarded single-window capture path can attest a Live image.
+        if (!display) {
+            bool check_live = false;
+            {
+                std::lock_guard lock(mu);
+                check_live = live.has_value();
+#ifdef WPIN_HAS_RTC
+                check_live = check_live || !visual_epoch.empty();
+#endif
+            }
+            const double verification_started = cfg.record_frame_backend_for_test ? steady_s() : 0;
+            if (!f.source_masks || (check_live && !window_masks_current(
+                    {f.win_x, f.win_y, f.win_x + f.win_w, f.win_y + f.win_h}, *f.source_masks))) {
+                // The direct capture loop invalidates the pool on publication failure.
+                reject_encoded_window(f.seq);
+                return false;
+            }
+            if (verification_started) send_check_ms = (steady_s() - verification_started) * 1000.0;
+            meta["window_privacy_verified"] = check_live;
+            if (check_live && f.timing.lab_density) meta["live_sparse"] = f.live_sparse;
+        }
         meta["scale"] = f.dpi_scale;
         ecu::json::Value disp = ecu::json::Value::object();
         disp["x"] = f.win_x;
@@ -746,13 +876,33 @@ struct ClientSession::Impl {
             std::lock_guard lock(mu);
             if (!running.load() || !connected.load() || !hold_reason.empty() || paused.load() ||
                 !target_is_available()) return false;
+            // A leased image becomes visible only after post-encode validation, in the same session.
+            if (f.dib_bgra) {
+                const bool bg_dib_ok = lab_bg_dib && lease_enabled && !display && !arbiter.is_stopped();
+#ifdef WPIN_HAS_RTC
+                const bool visual_dib_ok = direct_visual && !visual_epoch.empty() &&
+                    visual_epoch == visual_worker_epoch && !visual_cancel.load() && !arbiter.is_stopped();
+                if (!visual_dib_ok && !(bg_dib_ok && visual_epoch.empty())) return false;
+#else
+                if (!bg_dib_ok) return false;
+#endif
+                preview_bgra.clear();
+                preview_dib = f.dib_bgra;
+                last_seq = f.seq;
+                last_w = f.width;
+                last_h = f.height;
+            }
             std::optional<FrameDiagnostics> diagnostics;
             if (cfg.record_frame_backend_for_test)
                 diagnostics.emplace(FrameDiagnostics{f.capture_backend, f.timing, steady_s()});
+            if (diagnostics) {
+                diagnostics->timing.jpeg_payload_bytes = f.jpeg.size();
+                diagnostics->timing.send_privacy_ms = send_check_ms;
+            }
             sent_frames.push_back({f.seq, f.width, f.height,
                                    {f.win_x, f.win_y, f.win_x + f.win_w, f.win_y + f.win_h},
                                    f.captured_s,
-                                   display ? f.password_masks : std::vector<MaskRect>{},
+                                   (display || (live && live->options.allow_control)) ? f.password_masks : std::vector<MaskRect>{},
                                    display ? f.visible_windows : std::vector<DisplayWindowIdentity>{},
                                    std::move(diagnostics)});
             if (sent_frames.size() > 64) sent_frames.pop_front();
@@ -767,6 +917,16 @@ struct ClientSession::Impl {
         append_be32(bin, f.seq);
         bin.append(reinterpret_cast<const char*>(f.jpeg.data()), f.jpeg.size());
         if (!running.load() || !connected.load() || paused.load() || !target_is_available()) return false;
+#ifdef WPIN_HAS_RTC
+        if (f.dib_bgra) {
+            std::lock_guard lock(mu);
+            const bool bg_dib_ok = lab_bg_dib && lease_enabled && !display && visual_epoch.empty();
+            const bool visual_dib_ok = direct_visual && !visual_epoch.empty() &&
+                visual_epoch == visual_worker_epoch && !visual_cancel.load();
+            if ((!visual_dib_ok && !bg_dib_ok) || arbiter.is_stopped() || !hold_reason.empty() ||
+                paused.load() || !running.load() || !connected.load() || !target_is_available()) return false;
+        }
+#endif
         return send_raw(ecu::ws::Opcode::Binary, bin);
     }
 
@@ -975,6 +1135,11 @@ struct ClientSession::Impl {
             {
                 std::lock_guard lock(mu);
                 hold = !hold_reason.empty();
+                if (const auto* grant = cmd.get("live_grant")) {
+                    hold |= !live || !live->on || !live->options.allow_control ||
+                            live->id != grant->as_string_or("") || display || mode != InputMode::Background ||
+                            cfg.mode != "background" || !seq;
+                }
 #ifdef WPIN_HAS_RTC
                 if (const auto* via = cmd.get("video_epoch")) {
                     hold |= !visual_ready || via->as_string_or("") != visual_epoch;
@@ -983,12 +1148,38 @@ struct ClientSession::Impl {
                 for (const auto& frame : sent_frames) if (frame.seq == seq) { mapping = frame; break; }
             }
             RECT current{};
+            if (cmd.contains("live_grant") && (!mapping.seq || steady_s() - mapping.captured_at >= 4.0 ||
+                !GetWindowRect(target, &current) || !EqualRect(&current, &mapping.bounds))) hold = true;
             const auto absolute = [&](int64_t x, int64_t y) -> std::optional<POINT> {
                 if (!mapping.seq || x < 0 || y < 0 || x >= mapping.width || y >= mapping.height ||
                     !GetWindowRect(target, &current) || !EqualRect(&current, &mapping.bounds)) return {};
                 return POINT{static_cast<LONG>(x * (current.right - current.left) / mapping.width),
                              static_cast<LONG>(y * (current.bottom - current.top) / mapping.height)};
             };
+            if (const auto* grant = cmd.get("live_grant"); grant && !hold) {
+                // Keyboard focus is not a pixel. If any password field exists,
+                // reject Live keyboard actions instead of guessing the focus.
+                std::vector<MaskRect> current_masks;
+                std::string reason;
+                if (!command || !find_password_masks(target, current_masks, reason) ||
+                    !GetWindowRect(target, &current) || !EqualRect(&current, &mapping.bounds)) {
+                    hold = true;
+                } else if (verb == "click" || verb == "scroll") {
+                    auto x = arg("x"), y = arg("y");
+                    auto pt = absolute(x, y);
+                    const auto masked = [](const auto& masks, int64_t px, int64_t py) {
+                        return std::any_of(masks.begin(), masks.end(), [&](const auto& m) {
+                            return px >= m.x && py >= m.y && px < int64_t(m.x) + m.w && py < int64_t(m.y) + m.h;
+                        });
+                    };
+                    hold = !pt || masked(mapping.masks, x, y) || masked(current_masks, pt->x, pt->y);
+                } else {
+                    hold = (verb != "type" && verb != "press") || !current_masks.empty() || !mapping.masks.empty();
+                }
+                std::lock_guard lock(mu);
+                hold |= !live || !live->on || live->id != grant->as_string_or("") ||
+                        !live->options.allow_control || !hold_reason.empty();
+            }
             const auto element = [&]() -> const NativeControl* {
                 const auto* ref = cmd.get("element");
                 const auto* table = ref ? ref->get("table") : nullptr;
@@ -1279,7 +1470,7 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
     impl_->arbiter.start([this](const char* why) { emergency_stop(why); });
 
 #ifdef WPIN_HAS_RTC
-    impl_->visual_control_thread = std::thread([this] {
+    if (!impl_->direct_visual) impl_->visual_control_thread = std::thread([this] {
         while (impl_->visual_control_wake->wait(impl_->running)) impl_->pump_visual_control();
     });
 #endif
@@ -1323,6 +1514,7 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
 #endif
             impl_->sent_frames.clear();
             impl_->preview_bgra.clear();
+            impl_->preview_dib.reset();
             impl_->status = "已断开";
         }
         impl_->capture_wake.notify_all();
@@ -1334,6 +1526,11 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
     const bool record_capture_schedule = !monitor && cfg.record_frame_backend_for_test;
     impl_->cap_thread = std::thread([this, low_latency_window, display = monitor != nullptr,
                                      requested_capture_mta, record_capture_schedule] {
+        const bool tuned = !display && use_window_tuning();
+        const WindowTimer resolution(tuned && (low_latency_window || impl_->lab_bg_timer));
+#ifdef WPIN_HAS_RTC
+        std::optional<WindowTimer> visual_timer;
+#endif
         // Desktop UIA scans run on an MTA worker that owns no windows.
         // Keep the existing single-window apartment selection for WGC.
         const bool capture_mta = requested_capture_mta ? *requested_capture_mta
@@ -1355,6 +1552,10 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
             }
 #ifdef WPIN_HAS_RTC
             const auto visual_epoch = impl_->prepare_visual_transport();
+            if (tuned && !low_latency_window) {
+                if (visual_epoch.empty()) visual_timer.reset();
+                else if (!visual_timer) visual_timer.emplace(true);
+            }
             const bool frame_ready = impl_->visual_frame_ready.exchange(false);
             if (frame_ready) impl_->service_visual(visual_epoch);
 #endif
@@ -1495,6 +1696,7 @@ void ClientSession::stop() {
     impl_->executor.set_display_scope(nullptr);
     impl_->target_app.clear();
     impl_->preview_bgra.clear();
+    impl_->preview_dib.reset();
     impl_->sent_frames.clear();
     impl_->revoke_live_locked();
     impl_->live_allowed = false;
@@ -1503,6 +1705,8 @@ void ClientSession::stop() {
     impl_->live_reply_audio_frames = 0;
     impl_->hold_reason.clear();
     impl_->last_seq = 0;
+    impl_->frame_edge = {};
+    impl_->rejected_encoded_seq_for_test = 0;
     impl_->last_w = impl_->last_h = 0;
     impl_->last_capture_ms = impl_->last_action_ms = 0;
     impl_->capture_backend.clear();
@@ -1620,6 +1824,11 @@ bool ClientSession::start_live(const LiveOptions& options, std::string& error) {
         error = "实时协作已经启动。";
         return false;
     }
+    if (options.allow_control && (impl_->cfg.mode != "background" || vendor == "gemini-duplex" ||
+        options.provider == "fake:loopback")) {
+        error = "协作操控仅支持单窗口后台共享与支持工具的模型。";
+        return false;
+    }
     const auto serial = ++impl_->live_serial;
     impl_->live = Impl::LiveRun{serial, "live_" + ecu::crypto::random_hex(12), options, true, false, false};
     impl_->live_note.clear();
@@ -1633,6 +1842,26 @@ void ClientSession::stop_live() {
     std::lock_guard lock(impl_->mu);
     impl_->revoke_live_locked();
     impl_->capture_wake.notify_all();
+}
+
+bool ClientSession::direct_visual_for_test() const {
+#ifdef WPIN_HAS_RTC
+    return impl_->direct_visual;
+#else
+    return false;
+#endif
+}
+
+double ClientSession::combined_cpu_ms_for_test() const {
+    if (!impl_->cfg.record_frame_backend_for_test || !impl_->hub_proc) return -1;
+    double total = 0;
+    for (auto process : {GetCurrentProcess(), impl_->hub_proc}) {
+        FILETIME created{}, exited{}, system{}, user{};
+        if (!GetProcessTimes(process, &created, &exited, &system, &user)) return -1;
+        for (auto time : {system, user})
+            total += ((uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime) / 10000.0;
+    }
+    return total;
 }
 
 bool ClientSession::realtime_visual_available() {
@@ -1665,7 +1894,7 @@ bool ClientSession::set_realtime_visual(bool enabled, std::string& error) {
     impl_->visual_latest = {};
     impl_->visual_latest_at = 0;
     impl_->visual_cancel.store(false);
-    impl_->visual_note = "正在建立本机 H.264 WebRTC 连接。";
+    impl_->visual_note = impl_->direct_visual ? "正在建立本机 JPEG 直连。" : "正在建立本机 H.264 WebRTC 连接。";
     impl_->request_frame();
     return true;
 #else
@@ -1759,6 +1988,14 @@ void ClientSession::emergency_stop(const char* reason) {
     if (on_emergency_stop) on_emergency_stop(reason ? reason : "user_stop");
 }
 
+bool ClientSession::at_frame_edge_for_test(bool before_verify, std::function<void(uint32_t)> callback) {
+    std::lock_guard lock(impl_->mu);
+    if (!impl_->cfg.record_frame_backend_for_test || impl_->frame_edge || !impl_->running.load()) return false;
+    impl_->edge_before_verify = before_verify;
+    impl_->frame_edge = std::move(callback);
+    return true;
+}
+
 std::optional<FrameDiagnostics> ClientSession::frame_diagnostics_for_test(uint64_t seq) const {
     std::lock_guard lock(impl_->mu);
     const auto& frames = impl_->sent_frames;
@@ -1778,6 +2015,7 @@ SessionSnapshot ClientSession::snapshot(bool include_preview) const {
     s.status = impl_->status;
     s.target_app = impl_->target_app;
     s.last_seq = impl_->last_seq;
+    s.rejected_encoded_seq_for_test = impl_->rejected_encoded_seq_for_test;
     s.width = impl_->last_w;
     s.height = impl_->last_h;
     s.last_capture_ms = impl_->last_capture_ms;
@@ -1803,7 +2041,12 @@ SessionSnapshot ClientSession::snapshot(bool include_preview) const {
     s.visual_note = impl_->visual_note;
     s.visual_verified_frames = impl_->visual_verified;
 #endif
-    if (include_preview && s.connected && !s.paused && !s.privacy_held) s.last_preview_bgra = impl_->preview_bgra;
+    if (include_preview && s.connected && !s.paused && !s.privacy_held) {
+        if (impl_->preview_dib) {
+            const auto* bytes = impl_->preview_dib.get();
+            s.last_preview_bgra.assign(bytes, bytes + size_t(s.width) * s.height * 4);
+        } else s.last_preview_bgra = impl_->preview_bgra;
+    }
     return s;
 }
 
