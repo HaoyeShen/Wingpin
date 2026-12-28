@@ -3,6 +3,18 @@ import Testing
 @testable import ArchiveCore
 
 @Suite struct ProtocolTests {
+    @Test func taskReplyOnlyWhenAdvertised() throws {
+        let decoder = JSONDecoder()
+        let t = try decoder.decode(TaskUpdated.self, from: Data(#"{"task_id":7,"state":"stopped","title":"Test","notes":"Pick?","reply_kind":"question"}"#.utf8))
+        #expect(t.task_id == "7" && t.reply_kind == .question && t.notes == ["Pick?"])
+        let old = try decoder.decode(TaskUpdated.self, from: Data(#"{"task_id":8,"state":"stopped","notes":"Interrupted"}"#.utf8))
+        #expect(old.reply_kind == nil)
+        let normal = try JSONEncoder().encode(InputTextAppend(text: "task"))
+        #expect(!String(decoding: normal, as: UTF8.self).contains("reply_to"))
+        let reply = try JSONEncoder().encode(InputTextAppend(text: "Blue", replyTo: "7"))
+        #expect(try decoder.decode([String:String].self, from: reply) == ["text":"Blue", "reply_to":"7"])
+    }
+
     @Test func envelopeRoundTrip() throws {
         let create = SessionCreate(
             displays: [DisplayInfo(id: 1, widthPt: 1512, heightPt: 982, scale: 2, originX: 0, originY: 0)],

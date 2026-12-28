@@ -1,4 +1,5 @@
 import CoreVideo
+import ScreenCaptureKit
 import Foundation
 import Testing
 @testable import ArchiveClient
@@ -37,6 +38,60 @@ import Testing
 
     /// Wait until what the capture queue was given has run.
     func drain(_ c: ScreenCapturer) { c.queue.sync {} }
+
+    @Test func liveVideoAcceptsOnlyItsConfiguredSizeAndRestoresStillSize() throws {
+        var options = CaptureOptions()
+        options.mode = .app
+        options.targetApp = String(getpid())
+        let box = Box()
+        let c = ScreenCapturer(options: options, clock: SessionClock()) { box.frames.append($0) }
+        let area = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 640, heightPt: 360, scale: 2)
+        c.display = area
+        c.fullDisplay = area
+        c.bound = try #require(ProcessIdentity.of(getpid()))
+        c.displays = { [area] }
+        c.appWindows = { _ in [.init(number: 1, frame: CGRect(x:0,y:0,width:640,height:360))] }
+        c.secureFields = { _ in .mask([]) }
+
+        func buffer(_ w: Int, _ h: Int) throws -> CVPixelBuffer {
+            var pixels: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, nil, &pixels) == kCVReturnSuccess)
+            return try #require(pixels)
+        }
+
+        let still = try buffer(1280, 720)
+        let video = try buffer(1024, 576)
+        let published = DispatchSemaphore(value: 0)
+        let feed = ScreenVideoFeed(marksSequence: true, onFrame: { frame in
+            #expect(frame.jpegSequence == 2)
+            #expect(frame.mapping.shotW == 1024)
+            published.signal()
+        }, onEnd: { _ in })
+        defer { c.stop() }
+        #expect(c.geometry(of: still, displayTime: nil) == area)
+        #expect(c.geometry(of: video, displayTime: nil) == nil)
+        c.queue.sync {
+            c.process(still, status: .complete, displayTime: nil, captured: c.clock.now(), force: true)
+        }
+        c.setVideoFeed(feed)
+        drain(c)
+        #expect(c.configuration(for: area).width == 1024)
+        #expect(c.configuration(for: area).height == 576)
+        #expect(c.geometry(of: video, displayTime: nil) == area)
+        #expect(c.geometry(of: still, displayTime: nil) == nil)
+        c.queue.sync {
+            c.emit(video, width: 1024, height: 576, changed: nil, area: area, captured: c.clock.now(),
+                   sendJPEG: false, sendVideo: true)
+        }
+        #expect(published.wait(timeout: .now() + 2) == .success)
+        #expect(box.frames.map(\.width) == [1280, 1024])
+        c.regionSince = 100
+        #expect(c.geometry(of: video, displayTime: 99) == nil)
+        c.setVideoFeed(nil)
+        drain(c)
+        #expect(c.geometry(of: video, displayTime: 100) == nil)
+        #expect(c.geometry(of: still, displayTime: 100) == area)
+    }
 
     @Test func feedbackRetriesOnlyTheMissingPictureAndStopsOnSuccess() throws {
         let (c, box) = try capturer(quiet: 0.1)
@@ -155,5 +210,54 @@ extension QuietStreamTests {
         pending.pending?(try SecureFieldMaskTests.white())
         drain(d)
         #expect(pending.frames.isEmpty)
+    }
+}
+
+extension QuietStreamTests {
+    @Test func interruptedStreamsDropOldSnapshotsUntilARealFrameArrives() throws {
+        for status: SCFrameStatus in [.blank, .suspended, .stopped] {
+            let (c, box) = try capturer(quiet: 2, answer: false)
+            let pb = try SecureFieldMaskTests.white()
+            defer { c.stop() }
+            var invalidated = 0
+            c.onPreviewInvalidated = { invalidated += 1 }
+            c.process(pb, status: .complete, displayTime: nil, captured: 0, force: true)
+            let issued = try #require(c.inputRevision)
+            c.takeSnapshot(after: 0.01)
+            try #require(box.pending != nil)
+            c.process(pb, status: status, displayTime: nil, captured: 0.02, force: true)
+            #expect(c.inputRevision != issued && invalidated == 1)
+            box.pending?(pb)
+            drain(c)
+            c.process(pb, status: .idle, displayTime: nil, captured: 0.025, force: true)
+            c.takeSnapshot()
+            #expect(box.frames.count == 1 && box.asked == 1 && !c.snapshotPending)
+            c.process(pb, status: .complete, displayTime: nil, captured: 0.03, force: true)
+            #expect(box.frames.count == 2 && box.frames.last?.inputRevision != issued)
+        }
+    }
+
+    @Test func queuedImageCannotSurvivePrivacyHoldOrEqualSizedCropMove() throws {
+        for hold in [false, true] {
+            let (c, box) = try capturer(quiet: 2, answer: false)
+            defer { c.stop() }
+            let pb = try SecureFieldMaskTests.white()
+            c.takeSnapshot(after: 0.01)
+            try #require(box.pending != nil)
+            if hold {
+                c.secureFields = { _ in .hold(.focusedUnknown) }
+                #expect(c.maskFields(.app(123)) == nil)
+                c.secureFields = { _ in .mask([]) }
+            } else {
+                c.display.x += 32
+            }
+            box.pending?(pb)
+            drain(c)
+            #expect(box.frames.isEmpty && !c.snapshotPending)
+            c.takeSnapshot(after: 0.02)
+            box.pending?(pb)
+            drain(c)
+            #expect(box.frames.count == 1)
+        }
     }
 }

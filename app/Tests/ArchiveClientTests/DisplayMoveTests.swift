@@ -36,7 +36,9 @@ import Testing
         c.display = Self.first
         c.fullDisplay = Self.first
         c.secureFields = { _ in .mask([]) }
-        c.appWindows = { _ in box.windows }
+        c.appWindows = { _ in
+            box.windows.map { .init(number: 100, frame: CGRect(x:$0.x,y:$0.y,width:$0.w,height:$0.h)) }
+        }
         c.displays = { [Self.first, Self.second] }
         c.onError = { box.errors.append($0) }
         c.retarget = { dest, id, done in

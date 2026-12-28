@@ -57,4 +57,41 @@ import Testing
         #expect(throws: Failure.incomplete) { try valid.check(pending: 4, remaining: 3) }
         #expect(throws: Failure.incomplete) { try valid.check(pending: 1) }
     }
+
+    @Test func batchedLabelsAndStateUseSeparateSlotsAndNoFieldValue() throws {
+        let audit = AXSearch.TableAudit()
+        var absent = AXError.attributeUnsupported
+        let empty = try #require(AXValueCreate(.axError, &absent))
+        let names: [AnyObject] = ["同步" as NSString, empty, NSNull(), NSNumber(value: 9)]
+        var reads = [Int]()
+        let initial = try audit.decodeMetadata(names + ["帮助" as NSString], confirming: false) { i in
+            reads.append(i)
+            return "占位" as NSString
+        }
+        #expect(reads == [2])
+        #expect(initial.title == "同步" && initial.label.isEmpty && initial.placeholder == "占位")
+        #expect(initial.id == "9" && initial.help == "帮助")
+        let final = try audit.decodeMetadata(names + [NSNumber(value: false)], confirming: true) { _ in nil }
+        #expect(final.help.isEmpty && !final.enabled && final.placeholder.isEmpty)
+    }
+
+    @Test func ambiguousBatchErrorsRefuseTheEntireWindow() throws {
+        let audit = AXSearch.TableAudit()
+        var timeout = AXError.cannotComplete
+        let failed = try #require(AXValueCreate(.axError, &timeout))
+        let names = [AnyObject](repeating: "普通" as NSString, count: 4)
+        for row in [names, names + [failed], names + ["false" as NSString],
+                    names + [NSNull()], names + [NSNumber(value: true), failed]] {
+            #expect(throws: Failure.incomplete) {
+                try audit.decodeMetadata(row, confirming: true) { _ in throw Failure.incomplete }
+            }
+        }
+        for i in 0..<5 {
+            var row = names + ["帮助" as NSString]
+            row[i] = failed
+            #expect(throws: Failure.incomplete) {
+                try audit.decodeMetadata(row, confirming: false) { _ in nil }
+            }
+        }
+    }
 }

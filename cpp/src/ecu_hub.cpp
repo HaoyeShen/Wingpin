@@ -301,6 +301,7 @@ std::optional<ecu::json::Value> Hub::Session::wait_reply(const std::string& id, 
 }
 
 void Hub::Session::cancel_waits_locked() {
+    reply.reset();
     for (auto& [_, slot] : pending) slot->cancelled = true;
     pending.clear();
     state_cv.notify_all();
@@ -1143,6 +1144,18 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
         }
     } else if (type == "input.text.append" && data && data->is_object()) {
         const auto* tv = data->get("text");
+        if (const auto* ref = data->get("reply_to")) {
+            // A stale reply is never a new task, a voice command or an approval.
+            if (s->owner && ref->is_string() && !ref->as_string().empty() &&
+                tv && tv->is_string() && tv->as_string().find_first_not_of(" \t\r\n") != std::string::npos &&
+                !data->get("provider") && !data->get("replay") && !data->get("spoken") && !data->get("routine_only") &&
+                start_task_on_session(s, tv->as_string(), "", "", "model", 0, 0, 0, true, ref->as_string())) return;
+            auto error = json::Value::object();
+            error["code"] = "stale_reply";
+            error["message"] = "这条消息已失效，回复未执行。请核对当前任务。";
+            s->send_envelope("error", std::move(error));
+            return;
+        }
         if (tv && tv->is_string() && !tv->as_string().empty()) {
             const bool is_replay = data->get("replay") && data->get("replay")->as_bool();
             const std::string prov_ov = (data->get("provider") && data->get("provider")->is_string())
@@ -1152,7 +1165,7 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
                 auto words = speech::clean(tv->as_string());
                 accept_speech(s, {words, {}, speech::is_stop(words)});
             } else {
-                start_task_on_session(s, tv->as_string(), prov_ov, "", is_replay ? "model" : "user");
+                start_task_on_session(s, tv->as_string(), prov_ov, "", is_replay ? "model" : "user", 0, 0, 0, true);
             }
         }
     } else if (type == "task.activate" && data && data->is_object()) {
@@ -1174,7 +1187,7 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
             }
         }
         if (!task_title.empty()) {
-            start_task_on_session(s, task_title, "", "", "user");
+            start_task_on_session(s, task_title, "", "", "user", 0, 0, 0, true);
         }
     } else if ((type == "task.dismiss" || type == "task.finish") && data && data->is_object()) {
         std::string tid;
@@ -1191,6 +1204,7 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
             for (auto& t : s->tasks) {
                 std::string cur = t.get("task_id") ? t.get("task_id")->as_string_or("") : "";
                 if (cur == tid && !cur.empty()) {
+                    if (s->reply && s->reply->task == tid) s->reply.reset();
                     bool was_active = (t.get("state") && t.get("state")->as_string_or("") == "active");
                     t["state"] = target_state;
                     if (was_active) {
@@ -1232,7 +1246,7 @@ void Hub::accept_speech(const std::shared_ptr<Session>& s, const speech::Transcr
         return;
     }
     if (result.stop) stop_session(s);
-    else start_task_on_session(s, result.text, "", "", "user");
+    else start_task_on_session(s, result.text, "", "", "user", 0, 0, 0, true);
 }
 
 void Hub::end_audio(const std::shared_ptr<Session>& s) {
@@ -1310,6 +1324,7 @@ void Hub::handle_video_control(const std::shared_ptr<Session>& s, std::string_vi
                 s->reported_held.empty()) {
                 auto stream = std::make_shared<Session::VideoControl>();
                 stream->epoch = epoch->as_string();
+                s->reply.reset();
                 s->video_control = std::move(stream);
                 enabled = true;
             }
@@ -1552,7 +1567,13 @@ std::string sanitize_ax_text(std::string_view input, size_t max_chars = 48) {
         else if (c >= 0xE0) len = 3;
         else if (c >= 0xC0) len = 2;
         if (i + len > input.size()) break;
-        if (len == 1) {
+        // Keep each untrusted accessibility label on its one numbered row.
+        const auto unit = input.substr(i, len);
+        const bool separator = unit == "\u0085" || unit == "\u2028" || unit == "\u2029" ||
+            (unit >= "\u202A" && unit <= "\u202E") || (unit >= "\u2066" && unit <= "\u2069");
+        if (separator) {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        } else if (len == 1) {
             if (c < 0x20 || c == 0x7F) {
                 if (!out.empty() && out.back() != ' ') out.push_back(' ');
             } else if (c == '"') {
@@ -1581,6 +1602,9 @@ bool is_priority_ax_role(std::string_view role) {
 }
 
 std::string short_ax_role(std::string_view role) {
+    if (role.empty() || role.size() > 48 ||
+        role.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != std::string_view::npos)
+        return "Control";
     if (role.starts_with("AX") && role.size() > 2) return std::string(role.substr(2));
     return std::string(role);
 }
@@ -1657,21 +1681,25 @@ std::optional<int64_t> enclosing_native_window(const json::Value& windows, int64
     return candidate;
 }
 
-std::string format_native_controls_for_planner(const json::Value& nt, size_t max_items = 60) {
+std::string format_native_controls_for_planner(const json::Value& nt,
+        int64_t window, std::vector<planner::CheckboxRow>& boxes, size_t max_items = 60) {
+    boxes.clear();
     const auto* elems = nt.get("elements");
     if (!elems || !elems->is_array() || elems->as_array().empty()) return {};
     std::vector<const json::Value*> primary;
     std::vector<const json::Value*> secondary;
+    std::vector<int64_t> ids;
     for (const auto& item : elems->as_array()) {
         if (!item.is_object()) continue;
         const auto* nv = item.get("n");
         if (!nv || !nv->is_int() || nv->as_int() < 1) continue;
+        ids.push_back(nv->as_int());
         const std::string role = item.get("role") ? item.get("role")->as_string_or("") : "";
         if (role == "AXSecureTextField") return {};
         if (is_priority_ax_role(role)) primary.push_back(&item);
         else secondary.push_back(&item);
     }
-    auto emit_item = [](std::ostringstream& oss, const json::Value& item) {
+    auto emit_item = [&](std::ostringstream& oss, const json::Value& item) {
         const int64_t n = item.get("n")->as_int();
         const std::string role = item.get("role") ? item.get("role")->as_string_or("") : "";
         std::string label;
@@ -1689,6 +1717,27 @@ std::string format_native_controls_for_planner(const json::Value& nt, size_t max
         const auto* hv = item.get("h");
         if (xv && xv->is_number() && yv && yv->is_number() && wv && wv->is_number() && hv && hv->is_number()) {
             oss << " (" << xv->as_int() << "," << yv->as_int() << "," << wv->as_int() << "x" << hv->as_int() << ")";
+        }
+        // Only report an enumerated state for ordinary toggle controls.
+        // Never place raw accessibility values or text field contents into the prompt.
+        if (role == "AXCheckBox" || role == "AXRadioButton") {
+            const auto* v = item.get("value");
+            const auto state = v && v->is_string() ? std::string_view(v->as_string()) : std::string_view{};
+            const auto* enabled = item.get("enabled");
+            // ElementTable omits enabled for an enabled row. Reject any
+            // explicit non-true value and collisions even outside the visible 60.
+            if (role == "AXCheckBox" && !label.empty() && (state == "0" || state == "1") &&
+                (!enabled || (enabled->is_bool() && enabled->as_bool())) &&
+                window > 0 && xv && yv && wv && hv && xv->is_int() && yv->is_int() &&
+                wv->is_int() && hv->is_int() && xv->as_int() >= 0 && yv->as_int() >= 0 &&
+                wv->as_int() > 0 && hv->as_int() > 0 && std::count(ids.begin(), ids.end(), n) == 1) {
+                boxes.push_back({n, window, xv->as_int(), yv->as_int(), wv->as_int(), hv->as_int(),
+                                 label, state == "1"});
+            }
+            if (state == "0") oss << " [未选中]";
+            else if (state == "1") oss << " [已选中]";
+            else if (state == "2" && role == "AXCheckBox") oss << " [部分选中]";
+            else oss << " [状态未知]";
         }
         if (const auto* ev = item.get("enabled"); ev && ev->is_bool() && !ev->as_bool()) {
             oss << " [禁用]";
@@ -2053,6 +2102,7 @@ ecu::json::Value Hub::dispatch_control(const ecu::json::Value& req,
                     return make_err("请先在原模式松开按键或鼠标。");
                 if (mode == "drive") s->drive_channel = channel_id;
                 else if (s->drive_channel == channel_id) s->drive_channel.clear();
+                s->reply.reset();
                 keep_open = true;
                 auto v = ecu::json::Value::object();
                 v["mode"] = mode;
@@ -2069,6 +2119,7 @@ ecu::json::Value Hub::dispatch_control(const ecu::json::Value& req,
                     cleared_active = true;
                 }
                 s->mode = mode;
+                s->reply.reset();
             }
         }
         if (cleared_active && s->alive.load()) {
@@ -2301,7 +2352,8 @@ ecu::json::Value Hub::dispatch_control(const ecu::json::Value& req,
     return make_err("不支持的 Hub 操作: " + op);
 }
 
-void Hub::emit_task_updated(const std::shared_ptr<Session>& s, const ecu::json::Value& task) {
+void Hub::emit_task_updated(const std::shared_ptr<Session>& s, const ecu::json::Value& task,
+                            const std::string& reply_kind) {
     if (!s || !s->alive.load()) return;
     s->state_cv.notify_all();
     ecu::json::Value tu = ecu::json::Value::object();
@@ -2311,6 +2363,7 @@ void Hub::emit_task_updated(const std::shared_ptr<Session>& s, const ecu::json::
     if (const auto* ti = task.get("title")) tu["title"] = *ti;
     if (const auto* no = task.get("notes")) tu["notes"] = *no;
     if (const auto* orig = task.get("origin")) tu["origin"] = *orig;
+    if (s->owner && !reply_kind.empty()) tu["reply_kind"] = reply_kind;
     s->send_envelope("task.updated", std::move(tu));
 }
 
@@ -2321,6 +2374,7 @@ void Hub::stop_active_tasks(const std::shared_ptr<Session>& s, const std::string
     {
         std::lock_guard<std::mutex> lock(s->state_mu);
         s->task_cancel->store(true);
+        s->reply.reset();
         for (auto& t : s->tasks) {
             if (t.get("state") && t.get("state")->as_string_or("") == "active") {
                 s->cancel_waits_locked();
@@ -2337,7 +2391,8 @@ void Hub::stop_active_tasks(const std::shared_ptr<Session>& s, const std::string
 std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
     const std::shared_ptr<Session>& s, bool wait_for_frame, std::string& err_out,
     const std::atomic_bool* cancelled, std::chrono::steady_clock::time_point deadline,
-    double captured_after, std::optional<uint64_t> after_seq, PlannedFrame* plan) {
+    double captured_after, std::optional<uint64_t> after_seq, PlannedFrame* plan,
+    bool after_app_launch) {
     using namespace std::chrono;
     if (!s || !s->alive.load()) {
         err_out = "会话未连接";
@@ -2362,9 +2417,25 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
                (!after_seq || f.seq > *after_seq) && f.captured_after(captured_after);
     };
     if (wait_for_frame && !ready() && !s->privacy_blocked_locked()) {
-        s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(1500)), [&] {
-            return ready() || s->privacy_blocked_locked() || stopped();
-        });
+        if (after_app_launch) {
+            s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(120)), [&] {
+                return ready() || s->privacy_blocked_locked() || stopped();
+            });
+            if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
+                lock.unlock();
+                s->send_envelope("media.frame.refresh", ecu::json::Value::object());
+                lock.lock();
+                if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
+                    s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(6000)), [&] {
+                        return ready() || s->privacy_blocked_locked() || stopped();
+                    });
+                }
+            }
+        } else {
+            s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(1500)), [&] {
+                return ready() || s->privacy_blocked_locked() || stopped();
+            });
+        }
     }
     if (!wait_for_frame && !s->privacy_blocked_locked() && !s->ring.empty() &&
         (s->ring.back().width == 0 || s->ring.back().height == 0)) {
@@ -2413,10 +2484,26 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                                    const std::string& origin,
                                    int max_turns,
                                    int max_seconds,
-                                   int max_consecutive_refusals) {
+                                   int max_consecutive_refusals,
+                                   bool local_input,
+                                   const std::string& reply_to) {
     std::string eff_provider = provider_override.empty() ? cfg_.provider : provider_override;
     std::lock_guard transition(s->transition_mu);
     if (!s->alive.load()) return 0;
+    Session::Dialogue dialogue;
+    std::optional<uint64_t> reply_frame;
+    if (!reply_to.empty()) {
+        std::lock_guard lock(s->state_mu);
+        if (!local_input || !s->owner || !s->reply || s->reply->task != reply_to ||
+            s->reply->mode != (s->automatic_input ? "auto" : s->mode) ||
+            s->task_cancel->load() || s->planner_task_id || !s->active_channel.empty() ||
+            s->action_busy || !s->pending.empty() || s->privacy_blocked_locked() ||
+            s->video_control || s->ring.empty()) return 0;
+        reply_frame = s->ring.back().seq;
+        dialogue = std::move(*s->reply);
+        s->reply.reset();
+        eff_provider = dialogue.provider;
+    }
     stop_active_tasks(s, "stopped");
     auto token = std::make_shared<std::atomic_bool>(false);
 
@@ -2437,7 +2524,8 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
         task_rec["id"] = tid;
         task_rec["task_id"] = std::to_string(tid);
         task_rec["state"] = reject_external ? "failed" : "active";
-        task_rec["title"] = text;
+        // Do not expose the user's follow-up text in history, memory or MCP titles.
+        task_rec["title"] = dialogue.turns.empty() ? text : dialogue.turns.front().first;
         task_rec["origin"] = origin;
         task_rec["mode"] = mode_snap;
         ecu::json::Value notes = ecu::json::Value::array();
@@ -2450,15 +2538,19 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
     emit_task_updated(s, task_rec);
     if (reject_external) return tid;
 
-    launch([this, s, tid, text, eff_provider, mode_snap, max_turns, max_seconds, max_consecutive_refusals, token]() {
+    launch([this, s, tid, text, eff_provider, mode_snap, max_turns, max_seconds, max_consecutive_refusals,
+            token, local_input, reply_frame, dialogue = std::move(dialogue)]() mutable {
         ecu::planner::TaskRequest treq;
         treq.task_id = tid;
         treq.text = text;
+        treq.dialogue = std::move(dialogue.turns);
+        treq.inherited_form_only = dialogue.form_only;
         treq.provider_spec = eff_provider;
         treq.mode = mode_snap;
         treq.max_turns = max_turns;
         treq.max_seconds = max_seconds;
         ecu::planner::PlannerHost host;
+        host.owner_conversation = local_input && s->owner;
         host.refusal_limit = [s, max_consecutive_refusals] {
             std::lock_guard lock(s->state_mu);
             // A task may request a stricter limit, never raise the owner's live limit.
@@ -2471,17 +2563,27 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             : std::chrono::steady_clock::time_point::max();
         int64_t planned_generation = -1;
         PlannedFrame plan;
-        std::optional<uint64_t> after_seq;
+        std::optional<uint64_t> after_seq = reply_frame;
         double captured_after = -1;
+        bool after_app_launch = false;
+        bool skip_next_feedback = false;
         auto ax_retry_after = std::chrono::steady_clock::time_point::min();
-        host.observe = [this, s, token, deadline, &planned_generation, &plan, &after_seq, &captured_after](std::string& err_out) {
-            auto frame = observe_snapshot(s, true, err_out, token.get(), deadline, captured_after, after_seq, &plan);
+        host.set_next_feedback_skip = [&skip_next_feedback](bool skip) { skip_next_feedback = skip; };
+        host.observe = [this, s, token, deadline, &planned_generation, &plan, &after_seq, &captured_after, &after_app_launch](std::string& err_out) {
+            const bool launched = after_app_launch;
+            after_app_launch = false;
+            auto frame = observe_snapshot(s, true, err_out, token.get(), deadline, captured_after, after_seq, &plan, launched);
             if (!frame) return frame;
             planned_generation = frame->hold_generation;
             std::lock_guard lock(s->state_mu);
             frame->browser_address_guard = s->capture_mode == "app" &&
                 s->capabilities.contains("browser.address-guard") && !s->native_busy_locked();
             return frame;
+        };
+        host.require_new_frame = [s, token, &after_seq](uint64_t seq) {
+            after_seq = std::max(after_seq.value_or(0), seq);
+            if (s->alive.load() && !token->load())
+                s->send_envelope("media.frame.refresh", ecu::json::Value::object());
         };
         host.attach_controls = [this, s, token, deadline, &planned_generation, &ax_retry_after]
                                (planner::FrameSnapshot& frame) {
@@ -2522,7 +2624,10 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                         if (const auto* cval = ctl_res.get("value"); cval && cval->is_object() && !token->load()) {
                             if (const auto* nt = cval->get("native_table"); nt && nt->is_object()) {
                                 const std::string tid = nt->get("table") ? nt->get("table")->as_string_or("") : "";
-                                const std::string formatted = format_native_controls_for_planner(*nt, 60);
+                                const auto* selected = cval->get("selected_window");
+                                const auto* id = selected ? selected->get("id") : nullptr;
+                                const auto window = id && id->is_int() ? id->as_int() : 0;
+                                const std::string formatted = format_native_controls_for_planner(*nt, window, frame.checkboxes, 60);
                                 if (!tid.empty() && !formatted.empty()) {
                                     frame.native_table_id = tid;
                                     frame.native_window_label = picked->second;
@@ -2537,6 +2642,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                     frame.native_table_id.clear();
                     frame.native_window_label.clear();
                     frame.native_controls_text.clear();
+                    frame.checkboxes.clear();
                 }
             }
         };
@@ -2544,7 +2650,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             std::lock_guard lock(s->state_mu);
             return !s->privacy_blocked_locked() && s->hold_generation == planned_generation;
         };
-        host.execute_line = [this, s, token, &planned_generation, &plan, &after_seq, &captured_after, automatic = mode_snap == "auto", guide = mode_snap == "guide"]
+        host.execute_line = [this, s, token, &planned_generation, &plan, &after_seq, &captured_after, &after_app_launch, &skip_next_feedback, automatic = mode_snap == "auto", guide = mode_snap == "guide"]
             (const std::string& line, const std::string& route, const std::string& expected_table,
              const planner::BrowserGuard* browser_guard) -> planner::ActionReply {
             using State = planner::ActionReply::State;
@@ -2561,8 +2667,9 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             std::string e_out;
             std::vector<std::string> one = {line};
             // Both automatic and fixed input need a post-action capture.
-            // A timed hold/release sequence must not stall in the middle.
-            const bool feedback = !line.starts_with("hold ") && !line.starts_with("release ") &&
+            // A timed hold/release sequence or non-final macro step must not stall in the middle.
+            const bool skip_fb = std::exchange(skip_next_feedback, false);
+            const bool feedback = !skip_fb && !line.starts_with("hold ") && !line.starts_with("release ") &&
                                   !line.starts_with("wait ") && route != "dry-run" && route != "guide";
             std::optional<planner::BrowserGuard> fenced_guard;
             if (browser_guard) {
@@ -2583,7 +2690,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                     return {State::refused, "确认没有发送，画面映射已变化，请核对最新画面后继续。"};
                 }
                 if (e_out.starts_with("stale_table")) {
-                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时改用可见目标的像素坐标。"};
+                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时重新观察或暂停，不能猜测坐标。"};
                 }
                 return {State::interrupted, e_out};
             }
@@ -2654,6 +2761,10 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             std::optional<bool> changed;
             if (value->get("fresh_frame") && value->get("fresh_frame")->as_bool() && value->get("changed"))
                 changed = value->get("changed")->as_bool();
+            if (parsed && std::holds_alternative<ecu::commands::ParsedCommand>(*parsed) &&
+                std::get<ecu::commands::ParsedCommand>(*parsed).verb == "open") {
+                after_app_launch = true;
+            }
             return {State::executed, reply, changed};
         };
         host.on_say = [s, token](const std::string& txt) {
@@ -2694,6 +2805,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
         else if (result.status == "error" || result.status == "timeout" || result.status == "max_turns") final_state = "failed";
 
         bool reset_label = false;
+        std::string reply_kind;
         std::optional<ecu::json::Value> final_task;
         {
             std::lock_guard<std::mutex> lock(s->state_mu);
@@ -2702,6 +2814,20 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 s->planner_task_id = 0;
                 reset_label = s->active_channel.empty();
                 if (reset_label) s->reset_input_locked();
+                if (local_input && s->owner && reset_label && !s->video_control &&
+                    !s->privacy_blocked_locked() && s->hold_generation == planned_generation &&
+                    !result.reply_kind.empty() && !result.summary.empty()) {
+                    dialogue.task = std::to_string(tid);
+                    dialogue.provider = eff_provider;
+                    dialogue.mode = mode_snap;
+                    dialogue.form_only = result.form_only;
+                    dialogue.turns = std::move(treq.dialogue);
+                    dialogue.turns.emplace_back(text, result.summary);
+                    // Retain the original task and the latest five exchanges.
+                    if (dialogue.turns.size() > 6) dialogue.turns.erase(dialogue.turns.begin() + 1);
+                    s->reply = std::move(dialogue);
+                    reply_kind = result.reply_kind;
+                }
             }
             for (auto& t : s->tasks) {
                 if (t.get("id") && t.get("id")->is_int() && t.get("id")->as_int() == tid) {
@@ -2720,7 +2846,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 }
             }
         }
-        if (final_task) emit_task_updated(s, *final_task);
+        if (final_task) emit_task_updated(s, *final_task, reply_kind);
 
         if (reset_label && s->alive.load()) {
             ecu::json::Value lbl = ecu::json::Value::object();
@@ -2889,6 +3015,7 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                 return fail("stale_table: 控件列表已失效，请重新查看。");
             }
         }
+        s->reply.reset();
         s->action_busy = true;
         s->input_owner = lane_owner;
     }
@@ -3077,6 +3204,8 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             }
             if (want_feedback && i + 1 == expanded_lines.size()) {
                 cobj["feedback_frame"] = true;
+            } else if (!want_feedback && client_label == "builtin" && after_ms == 0) {
+                cobj["feedback_frame"] = false;
             }
             ecu::safety::Verdict verdict;
             {
@@ -3102,8 +3231,13 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
         auto record_success = [&](const PreparedCmd& p, const json::Value& result) {
             any_ok = true;
             if (want_feedback) {
-                if (const auto* after = result.get("feedback_after"); after && after->is_number())
+                // A fence from a prior item alone cannot cover a later
+                // successful item whose result supplies no usable clock.
+                const auto* after = result.get("feedback_after");
+                if (after && after->is_number() && std::isfinite(after->as_double()) && after->as_double() >= 0)
                     feedback_after = std::max(feedback_after, after->as_double());
+                else
+                    feedback_after = -1;
             }
             results.as_array().push_back(p.line + " (ok)");
             std::lock_guard lock(s->state_mu);
@@ -3199,7 +3333,9 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             for (size_t i = 0; i < prepared.size(); ++i) {
                 const auto& p = prepared[i];
                 double received_at = 0;
-                auto r = s->wait_reply(p.cid, capped_ms(10000), &received_at, &receipt_seq);
+                uint64_t seen = 0;
+                auto r = s->wait_reply(p.cid, capped_ms(10000), &received_at, &seen);
+                receipt_seq = std::max(receipt_seq, seen);
                 if (!r) {
                     saw_failure = true;
                     all_safe_refusal = false;
@@ -3351,7 +3487,9 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                 }
                 transition.unlock();
                 double received_at = 0;
-                auto r = s->wait_reply(p.cid, capped_ms(10000), &received_at, &receipt_seq);
+                uint64_t seen = 0;
+                auto r = s->wait_reply(p.cid, capped_ms(10000), &received_at, &seen);
+                receipt_seq = std::max(receipt_seq, seen);
                 if (!r) {
                     saw_failure = true;
                     all_safe_refusal = false;
@@ -3385,7 +3523,10 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
         if (after_ms > 0 && any_ok) {
             // A missing client-clock fence must not allow the next model turn
             // to reuse the old picture or a transient frame sent before the ACK.
-            const auto after_seq = plan && feedback_after < 0 ? std::max(frame_seq, receipt_seq) : frame_seq;
+            // External steps and built-in plans share the same fallback. Only a
+            // client capture-time fence can establish that a pre-ACK frame
+            // represents the completed action.
+            const auto after_seq = feedback_after < 0 ? std::max(frame_seq, receipt_seq) : frame_seq;
             if (plan) out["feedback_after_seq"] = static_cast<int64_t>(after_seq);
             if (feedback_after >= 0 && client_label == "builtin") out["feedback_after"] = feedback_after;
             // A later sequence alone may show a transient mouse-down, or a

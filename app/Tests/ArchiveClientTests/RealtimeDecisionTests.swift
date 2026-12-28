@@ -27,6 +27,38 @@ private final class DecisionFixtureProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Suite struct RealtimeDecisionTests {
+    @Test func aQuestionCannotContainAnActionOrCountAsDone() {
+        #expect(RealtimeVisionModel.parseResponse(#"note "选哪个？""#, width: 30, height: 30) == .question("选哪个？"))
+        for invalid in ["note", "note \"\"", "note \"继续吗？\"\nclick 12 18", "click 2 3\nnote \"x\""] {
+            if case .reobserve = RealtimeVisionModel.parseResponse(invalid, width: 30, height: 30) { continue }
+            Issue.record("混合指令不应产生操作或交互问题")
+        }
+        var history = VisionDialogue()
+        for n in 0..<9 { history = history.adding(task: "Q\(n)", response: "A\(n)") }
+        let turns = history.messages
+        #expect(turns.count == 12 && history.originalTask == "Q0")
+        #expect(turns.compactMap { $0["role"] as? String } == Array(repeating: ["user", "assistant"], count: 6).flatMap { $0 })
+        #expect(turns.last?["content"] as? String == "A8")
+    }
+
+    @Test func deepSeekTruncationCannotBecomeAnActionOrARefusalRetry() throws {
+        for reason in ["length", "insufficient_system_resource", "content_filter", "aborted", "tool_calls", "unknown"] {
+            for mixed in [true, false] {
+                var msg = ["content": "click 42 8", "reasoning_content": "SENSITIVE_DATA"]
+                if mixed { msg["refusal"] = "SENSITIVE_DATA" }
+                let choice: [String: Any] = ["message": msg, "finish_reason": reason]
+                let data = try JSONSerialization.data(withJSONObject: ["choices": [choice]])
+                #expect(RealtimeVisionModel.completeDecision(from: data, requireStop: true) == nil)
+                let e = RealtimeVisionModel.deepSeekInterruption(data)
+                let retry = !mixed && (reason == "length" || reason == "insufficient_system_resource")
+                #expect(e.code == (retry ? 1 : 2))
+                #expect(!e.localizedDescription.contains("SENSITIVE_DATA") && !e.localizedDescription.contains("42 8"))
+            }
+        }
+        let missing = Data(#"{"choices":[{"message":{"content":"click 4 5"}}]}"#.utf8)
+        #expect(RealtimeVisionModel.completeDecision(from: missing, requireStop: true) == nil)
+    }
+
     @Test func useCurrentImageAndReturnOnlyOneAction() {
         let px = RealtimeVisionModel.instruction(width: 1024, height: 576, space: .pixels)
         let normalized = RealtimeVisionModel.instruction(width: 1024, height: 576, space: .normalized1000)

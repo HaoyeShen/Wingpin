@@ -27,6 +27,31 @@ import Testing
 
     // MARK: Pixels
 
+    @MainActor @Test func privateReplyDraftIsRedactedEvenWhenOwnWindowsAreShared() throws {
+        var options = CaptureOptions()
+        options.mode = .screen
+        options.includeOwnWindows = true
+        let clock = SessionClock()
+        var frames: [CapturedFrame] = []
+        let capture = ScreenCapturer(options: options, clock: clock) { frames.append($0) }
+        capture.secureFields = { _ in .mask([]) }
+        let source = try Self.white()
+        OwnWindows.setReplyPanel(Self.field)
+        defer { OwnWindows.setReplyPanel(nil) }
+        let during = clock.now()
+        func emit(_ instant: Double) throws -> UInt8 {
+            capture.emit(source, width: 160, height: 120, changed: [], area: Self.area, captured: instant)
+            let frame = try #require(frames.last)
+            let luma = MaskTests.luma(frame.jpeg)
+            #expect(luma.px[96 * 160 + 60] > 240)
+            return luma.px[20 * 160 + 60]
+        }
+        #expect(try emit(during) < 10)
+        OwnWindows.setReplyPanel(nil)
+        #expect(try emit(during) < 10)
+        #expect(try emit(clock.now() + 1) > 240)
+    }
+
     @Test func screenFramesHideThePasswordFields() throws {
         var frames = [CapturedFrame]()
         let capture = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }

@@ -87,11 +87,33 @@ public final class SecureFieldMask: @unchecked Sendable {
 
     private let lock = NSLock()
     /// The last scan: its app, when, and the password fields found.
-    private var last: (pid: pid_t, at: Double, rects: [CGRect])?
+    private var last: (pid: pid_t, at: Double, rects: [CGRect], complete: Bool)?
+    private var recordingWindow: CGRect?
+    private var scanGeneration: UInt64 = 0
     private var scanning = false
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
     private var trust: (at: Double, ok: Bool)?
+
+    /// A saved movie cannot retract a frame. Require a complete first scan,
+    /// bound its age, and never reuse absolute rectangles after a window move.
+    /// A recorder has its own mask instance, independent of any live client.
+    func recordingMask(pid: pid_t, window: CGRect) -> [CGRect]? {
+        lock.lock()
+        if recordingWindow != window {
+            recordingWindow = window
+            scanGeneration &+= 1
+            last = nil
+        }
+        lock.unlock()
+        guard case .mask(let focusedAndKnown) = verdict(.app(pid)) else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let current = last, current.pid == pid, recordingWindow == window,
+              current.complete, now() - current.at <= 2 * ttl else { return nil }
+        // A refresh can finish between verdict and this lock.
+        return focusedAndKnown + current.rects.filter { !focusedAndKnown.contains($0) }
+    }
 
     public func verdict(_ scope: Scope) -> Verdict {
         guard isTrusted() else { return .hold(.noAccess) }
@@ -119,6 +141,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         guard let pid else { return pageHold.map { .hold($0) } ?? .mask(out) }
         lock.lock()
         let known = last?.pid == pid ? last?.rects ?? [] : []
+        let generation = scanGeneration
         let due = !scanning && (last?.pid != pid || now() - (last?.at ?? 0) >= ttl)
         if due { scanning = true }
         lock.unlock()
@@ -126,7 +149,9 @@ public final class SecureFieldMask: @unchecked Sendable {
             let refresh: @Sendable () -> Void = { [self] in
                 let found = scan(pid)
                 lock.lock()
-                last = (pid, now(), found.rects)
+                if generation == scanGeneration {
+                    last = (pid, now(), found.rects, !found.capped && !found.incomplete)
+                }
                 scanning = false
                 let first = found.capped && cappedLogged.insert(pid).inserted
                 lock.unlock()
@@ -749,6 +774,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     public struct Scan: Equatable, Sendable {
         public var rects: [CGRect]
         public var capped = false  // stopped at maxNodes or the deadline: fields past it are not found
+        var incomplete = false
     }
 
     static func scanSecure(pid: pid_t, maxNodes: Int = 1500, deadline: Double = 0.3) -> Scan {
@@ -773,6 +799,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             return tagged.filter { $0.1 != "AXWebArea" } + tagged.filter { $0.1 == "AXWebArea" }
         }
         var stack = tagged(elements(app, kAXWindowsAttribute))
+        if stack.isEmpty { out.incomplete = true }
         var seen = 0
         while let (el, role) = stack.popLast() {
             guard seen < maxNodes, !late() else { out.capped = true; break }
@@ -780,6 +807,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             if ElementContext.isSecure(role: role, subrole: text(string(el, kAXSubroleAttribute))) {
                 if case .value(let f) = frame(el), [f.origin.x, f.origin.y, f.size.width, f.size.height].allSatisfy(\.isFinite),
                    f.size.width > 0, f.size.height > 0 { out.rects.append(f) }
+                else { out.incomplete = true }
                 continue  // nothing under a password field is read
             }
             stack += tagged(elements(el, kAXChildrenAttribute))

@@ -85,9 +85,9 @@ struct WingpinWordmark: View {
 }
 
 enum StatusIcon {
-    static func image(running: Bool, variant: BrandIcon = .light, highContrast: Bool = false) -> NSImage {
+    static func image(running: Bool, variant: BrandIcon = .light, highContrast: Bool = false, recording: Bool = false) -> NSImage {
         let dark = variant == .dark
-        let foreground = running ? (dark ? 0x66D9FF : 0x104FC2) : 0
+        let foreground = running || recording ? (dark ? 0x66D9FF : 0x104FC2) : 0
         let droplet = running ? (dark ? 0x58FFE3 : 0x007C87) : 0
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
             guard let c = NSGraphicsContext.current?.cgContext else { return false }
@@ -101,11 +101,17 @@ enum StatusIcon {
                 c.addPath(shape)
                 c.fillPath()
             }
-            fill(AzureArtwork.smallMark, highContrast && running ? (dark ? 0xFFFFFF : 0x001834) : foreground)
-            fill(AzureArtwork.smallDrop, droplet)
+            fill(AzureArtwork.smallMark, highContrast && (running || recording) ? (dark ? 0xFFFFFF : 0x001834) : foreground)
+            if recording {
+                let circle = CGRect(x: 56, y: 56, width: 43, height: 43)
+                fill(CGPath(ellipseIn: circle, transform: nil), 0xFFFFFF)
+                fill(CGPath(ellipseIn: circle.insetBy(dx: 5, dy: 5), transform: nil), 0xEF233F)
+            } else {
+                fill(AzureArtwork.smallDrop, droplet)
+            }
             return true
         }
-        image.isTemplate = !running
+        image.isTemplate = !running && !recording
         return image
     }
 }
@@ -118,10 +124,19 @@ final class BrandAppearance {
     private var contrastObserver: NSObjectProtocol?
     private weak var button: NSStatusBarButton?
     private var running = false
+    private var recording = false
     private var previous: BrandIcon?
+    private struct BarStyle: Equatable {
+        let running: Bool
+        let variant: BrandIcon
+        let highContrast: Bool
+        let recording: Bool
+    }
+    private var lastBarStyle: BarStyle?
 
     func start(button: NSStatusBarButton?) {
         self.button = button
+        lastBarStyle = nil
         appObserver = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] _, _ in
             DispatchQueue.main.async { self?.applyApplicationIcon() }
         }
@@ -135,16 +150,24 @@ final class BrandAppearance {
         redraw()
     }
 
-    func setRunning(_ next: Bool) {
-        guard next != running else { return }
+    func setRunning(_ next: Bool, recording: Bool = false) {
+        guard next != running || self.recording != recording else { return }
         running = next
+        self.recording = recording
         redraw()
     }
 
     private func redraw() {
         guard let button else { return }
-        button.image = StatusIcon.image(running: running, variant: .resolve(button.effectiveAppearance),
-                                        highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
+        // Assigning the image may notify effectiveAppearance again, even if
+        // the menu bar has not changed. Break the feedback loop before drawing.
+        let style = BarStyle(running: running, variant: .resolve(button.effectiveAppearance),
+                             highContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+                             recording: recording)
+        guard style != lastBarStyle else { return }
+        lastBarStyle = style
+        button.image = StatusIcon.image(running: style.running, variant: style.variant,
+                                        highContrast: style.highContrast, recording: style.recording)
     }
 
     private func applyApplicationIcon() {

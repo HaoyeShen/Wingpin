@@ -50,7 +50,8 @@ private final class PairFixture: @unchecked Sendable {
         return true
     }
 
-    func run(status: String, extraFrame: Bool, cancel: CancelPoint? = nil, count: Int = 1) throws -> RealtimeVisionRunReport {
+    func run(status: String, extraFrame: Bool, cancel: CancelPoint? = nil, count: Int = 1,
+             question: String? = nil) throws -> RealtimeVisionRunReport {
         guard let receiver else { throw Failure.setup }
         let agent = RealtimeVideoAgent(receiver: receiver)
         self.agent = agent
@@ -114,6 +115,7 @@ private final class PairFixture: @unchecked Sendable {
         return agent.run(modelSpec: "scripted", task: "fixture", maxSteps: count + 1,
                          expectMinActions: status == "stale_frame" ? 0 : count, scriptedDecision: { obs, round in
             self.selected.append(obs.frame)
+            if let question { return .question(question) }
             if round > count { return .done(summary: "done") }
             return .click(x: 20, y: 20, raw: "click")
         })
@@ -122,6 +124,14 @@ private final class PairFixture: @unchecked Sendable {
 
 @Suite(.serialized)
 struct RealtimeReobserveTests {
+    @Test func askingTheOwnerStopsTheVideoTurnWithoutAnyClick() throws {
+        let fixture = PairFixture()
+        let report = try fixture.run(status: "executed", extraFrame: false, question: "选哪种颜色？")
+        #expect(report.question == "选哪种颜色？" && report.summary == report.question)
+        #expect(!report.taskSucceeded && !report.modelVerifiedDone && report.error == nil)
+        #expect(report.actionsExecuted == 0 && fixture.requests.isEmpty && fixture.selected.count == 1)
+    }
+
     @MainActor @Test func onlyAuthorizedStaleMappingsCanRefresh() {
         var config = SessionConfig()
         config.captureEnabled = false

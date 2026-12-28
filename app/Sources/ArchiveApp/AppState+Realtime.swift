@@ -108,12 +108,14 @@ extension AppState {
             notify(CompanionNotice(short: perm.short, full: perm.full), state: .error)
             return
         }
+        dismissPointerMessage()
         realtimeVisual = true
         realtimeNotice = .ready(sharedApp ?? "")
         if session == nil || status != .connected { connect() }
     }
 
     func stopRealtimeVisual(reason: String? = nil) {
+        if pointerMessage?.vision != nil { dismissPointerMessage() }
         pendingRealtimeTask = nil
         if let bridge = realtimeBridgeBox as? RealtimeVisualBridge {
             bridge.cancel()
@@ -175,10 +177,11 @@ extension AppState {
         executeRealtimeVisualTask(task)
     }
 
-    private func executeRealtimeVisualTask(_ text: String) {
-        guard let session, status == .connected else {
+    @discardableResult
+    func executeRealtimeVisualTask(_ text: String, dialogue: VisionDialogue = .init()) -> Bool {
+        guard let session, let sessionID = session.sessionID, status == .connected else {
             realtimeNotice = .notReady
-            return
+            return false
         }
         if let old = realtimeBridgeBox as? RealtimeVisualBridge {
             old.cancel()
@@ -186,18 +189,19 @@ extension AppState {
         }
         guard let bridge = RealtimeVisualBridge(), let url = bridge.startListening(timeout: 4.0) else {
             showProblem(ECUL10n.text("无法启动本机实时视觉接收通道。"))
-            return
+            return false
         }
         guard session.startRealtimeVideo(receiver: .local(url), allowControl: true) else {
             bridge.cancel()
             showProblem(ECUL10n.text("无法开启单应用实时视频控制：请确认仅共享单个应用、处于后台模式，且已授予「屏幕录制 / 辅助功能 / 输入监控」权限。"))
-            return
+            return false
         }
         realtimeBridgeBox = bridge
         let recordID = UUID().uuidString
         realtimeVisualTaskID = recordID
+        let title = dialogue.originalTask ?? text
         tasks.insert(TaskRecord(id: recordID, run: "realtime/\(recordID)",
-                                title: ECUL10n.choose("实时视觉 · \(text)", "Live vision · \(text)"), state: "active",
+                                title: ECUL10n.choose("实时视觉 · \(title)", "Live vision · \(title)"), state: "active",
                                 started: Date(), ended: nil, mode: "background"), at: 0)
         saveHistory()
         realtimeNotice = .message("正在通过实时画面分析与执行…")
@@ -209,6 +213,7 @@ extension AppState {
         bridge.runTask(
             modelSpec: spec,
             task: text,
+            dialogue: dialogue,
             maxSteps: 12,
             expectMinActions: 1,
             liveRefusalLimit: session.refusalLimit,
@@ -218,14 +223,15 @@ extension AppState {
             },
             onProgress: { msg in
                 DispatchQueue.main.async {
-                    guard let s = stateBox.value, s.realtimeVisualTaskID == recordID else { return }
+                    guard let s = stateBox.value, s.realtimeVisualTaskID == recordID,
+                          s.session?.sessionID == sessionID else { return }
                     s.realtimeNotice = .progress(msg)
                 }
             },
             completion: { report in
                 DispatchQueue.main.async {
                     guard let s = stateBox.value else { return }
-                    let isCurrent = (s.realtimeVisualTaskID == recordID)
+                    let isCurrent = s.realtimeVisualTaskID == recordID && s.session?.sessionID == sessionID
                     // A late completion cannot tear down a replacement task's video channel.
                     if isCurrent {
                         s.session?.stopRealtimeVideo()
@@ -233,13 +239,17 @@ extension AppState {
                         s.realtimeVisualTaskID = nil
                     }
                     if let idx = s.tasks.firstIndex(where: { $0.id == recordID }) {
-                        s.tasks[idx].state = report.taskSucceeded ? "done" : (report.error == "cancelled" ? "stopped" : "failed")
+                        s.tasks[idx].state = report.taskSucceeded ? "done" :
+                            (report.error == "cancelled" || report.question != nil ? "stopped" : "failed")
                         s.tasks[idx].ended = Date()
                         s.tasks[idx].notes = report.notes
                     }
                     s.saveHistory()
                     guard isCurrent else { return }
-                    if report.taskSucceeded {
+                    if let question = report.question {
+                        s.showAnswer(question)
+                        s.realtimeNotice = .message(ECUL10n.choose("等待你的回答", "Waiting for your reply"))
+                    } else if report.taskSucceeded {
                         s.answerIsProblem = false
                         s.answerNote = String(format: ECUL10n.text("实时闭环完成 · %d 步 · %.1f s"), report.actionsExecuted, report.taskTotalMs / 1000)
                         s.answer = report.summary
@@ -248,9 +258,14 @@ extension AppState {
                         s.showProblem(report.error ?? report.summary)
                         s.realtimeNotice = .unverified(report.error ?? report.summary)
                     }
+                    if (report.question != nil || report.taskSucceeded), s.realtimeVisual, s.providerSpec == spec {
+                        s.offerPointerMessage(report.summary, kind: report.question == nil ? .answer : .question,
+                                              task: recordID, vision: dialogue.adding(task: text, response: report.summary))
+                    }
                 }
             }
         )
+        return true
     }
 }
 

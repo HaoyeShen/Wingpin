@@ -287,6 +287,7 @@ final class AppState: ObservableObject {
     @Published var brainURL: String { didSet { defaults.set(brainURL, forKey: "brainURL") } }
     @Published var provider: String {
         didSet {
+            if oldValue != provider { dismissPointerMessage() }
             defaults.set(provider, forKey: "provider")
             if provider != "MCP", provider != "Demo" { personalProvider = provider }
             if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
@@ -294,6 +295,7 @@ final class AppState: ObservableObject {
     }
     @Published var model: String {
         didSet {
+            if oldValue != model { dismissPointerMessage() }
             defaults.set(model, forKey: "model")
             if provider != "MCP", provider != "Demo" { personalModel = model }
             if !pickingFirstModel { providerPickedForMe = false }  // a typed model is kept at the next launch too
@@ -356,7 +358,22 @@ final class AppState: ObservableObject {
             session?.setMaxConsecutiveRefusals(clamped)
         }
     }
-    @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
+    @Published var showBuddy: Bool {
+        didSet {
+            defaults.set(showBuddy, forKey: "showBuddy")
+            overlay.model.visible = showBuddy
+            if !showBuddy { dismissPointerMessage() }
+        }
+    }
+    /// Local presentation only. Keep capture consent, the model's filter,
+    /// and the current session unchanged when switching during a task.
+    @Published var recordPointer: Bool {
+        didSet {
+            guard oldValue != recordPointer else { return }
+            defaults.set(recordPointer, forKey: "recordPointer")
+            overlay.setRecordPointer(recordPointer)
+        }
+    }
     @Published var edgeGlow: Bool {
         didSet { defaults.set(edgeGlow, forKey:"archive.edge"); overlay.controlEdgeEnabled = edgeGlow }
     }
@@ -426,6 +443,7 @@ final class AppState: ObservableObject {
     /// disclosure names it, and accepting turns Live on.
     @Published var wantsLive = false
     @Published var wantsPersonalDisclosure = false
+    var personalDisclosureAccepted: Bool { consent.covers(personalRecipients) }
     private var personalRecipients: [String] {
         let config = brainConfigText
         let env = ProcessInfo.processInfo.environment
@@ -448,7 +466,7 @@ final class AppState: ObservableObject {
     var disclosureAccepted: Bool { consent.covers(shownRecipients) }
     /// Set when something wanted to connect before the disclosure was accepted.
     @Published var needsDisclosure = false {
-        didSet { if needsDisclosure { sharedFramePreview.clear() } }
+        didSet { if needsDisclosure { sharedFramePreview.clear(); dismissPointerMessage() } }
     }
     /// Shows the disclosure window (set by the app delegate).
     var showDisclosure: () -> Void = {}
@@ -586,7 +604,7 @@ final class AppState: ObservableObject {
     var pasteboard: PasteboardWriting = SystemPasteboard()
 
     @Published var status: ConnectionStatus = .off {
-        didSet { if status != .connected { sharedFramePreview.clear() } }
+        didSet { if status != .connected { sharedFramePreview.clear(); dismissPointerMessage() } }
     }
     @Published var label: BuddyState = .idle {
         didSet { if label == .paused { sharedFramePreview.clear() } }
@@ -645,6 +663,9 @@ final class AppState: ObservableObject {
 
     let defaults: UserDefaults
     let overlay = OverlayController()
+    let windowRecording = WindowRecordingControl()
+    var pointerMessage: PointerMessage? { didSet { presentPointerMessage?(pointerMessage) } }
+    var presentPointerMessage: ((PointerMessage?) -> Void)?
     var hideCommandBox: () -> Void = {}
     let brain = BrainProcess()
     /// Keychain read for the brain we start; `--self-test` reads nothing.
@@ -688,7 +709,7 @@ final class AppState: ObservableObject {
     var forcedMode: InputMode?
     let sharedFramePreview = SharedFramePreview()
     var session: ClientSession? {
-        didSet { if oldValue !== session { sharedFramePreview.clear() } }
+        didSet { if oldValue !== session { sharedFramePreview.clear(); dismissPointerMessage() } }
     }
     var previewAllowed: Bool {
         status == .connected && label != .paused && !inputPaused && !needsDisclosure
@@ -802,6 +823,7 @@ final class AppState: ObservableObject {
         let storedRefusals = d.object(forKey: "maxConsecutiveRefusals") as? Int ?? SessionCreate.defaultMaxConsecutiveRefusals
         maxConsecutiveRefusals = SessionCreate.clampMaxConsecutiveRefusals(storedRefusals)
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
+        recordPointer = d.bool(forKey: "recordPointer")
         edgeGlow = d.object(forKey:"archive.edge") as? Bool ?? true
         gameMode = Self.savedGameMode(in: d)
         followCursor = d.bool(forKey: "azure.follow")
@@ -832,6 +854,7 @@ final class AppState: ObservableObject {
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
         tasks = self.historyStore.load()
+        overlay.setRecordPointer(recordPointer)
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -997,7 +1020,7 @@ final class AppState: ObservableObject {
 
     /// A capture change takes effect on a fresh session.
     func captureChanged(_ changed: Bool) {
-        if changed { sharedFramePreview.clear() }
+        if changed { sharedFramePreview.clear(); dismissPointerMessage() }
         if changed && realtimeVisual && (captureMode != .app || sharedApp == nil) {
             stopRealtimeVisual(reason: nil)
         }
@@ -1336,6 +1359,7 @@ final class AppState: ObservableObject {
         s.events.previewInvalidated = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
             self.sharedFramePreview.clear()
+            self.dismissPointerMessage()
         }
         s.events.frame = { [weak self, weak s] frame in
             guard let self, self.sharedFramePreview.visible, let s, self.session === s else { return }
@@ -1353,6 +1377,7 @@ final class AppState: ObservableObject {
         }
         s.events.executionStarted = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
+            self.dismissPointerMessage()
             self.hideCommandBox()
         }
         s.events.connected = { [weak self, weak s] created in
@@ -1444,6 +1469,8 @@ final class AppState: ObservableObject {
         }
         s.onLocalPause = { [weak self, weak s] in
             guard let self, let s, self.session === s else {return}
+            self.windowRecording.stop()
+            self.dismissPointerMessage()
             // Do not wait for an acknowledgement from a busy or lost Hub.
             self.setLive(false)
             self.label = .paused
@@ -1510,6 +1537,7 @@ final class AppState: ObservableObject {
     func ask(_ text: String, replay: Bool = false) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        dismissPointerMessage()
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
@@ -1685,6 +1713,8 @@ final class AppState: ObservableObject {
     func pauseControl() { stopActivity(paused: true) }
 
     private func stopActivity(paused: Bool) {
+        windowRecording.stop()
+        dismissPointerMessage()
         sharedFramePreview.clear()
         let hadRealtime = realtimeVisual || realtimeVisualTaskID != nil || pendingRealtimeTask != nil || realtimeBridgeBox != nil
         stopRealtimeVisual(reason: hadRealtime ? ECUL10n.text("已停止") : nil)
@@ -1844,6 +1874,7 @@ final class AppState: ObservableObject {
     /// Opt-in microphone and screen collaboration. Dictation alone never
     /// grants permission to stream, even for an already connected session.
     func setLive(_ on: Bool) {
+        if on { dismissPointerMessage() }
         if !on { wantsLive = false; endLive(notify: true); return }
         guard !live else { return }
         if inputPaused {
@@ -2062,11 +2093,17 @@ final class AppState: ObservableObject {
             if let run = record.run, run.hasPrefix(prefix) { removedHistoryRuns.insert(run) }
         }
         tasks = change.remaining
+        if let message = pointerMessage, change.removed.contains(where: {
+            message.vision == nil ? $0.run == TaskBook.run(session: brainSession, task: message.taskID) : $0.id == message.taskID
+        }) {
+            dismissPointerMessage()
+        }
         return .removed
     }
 
     func taskUpdated(_ t: TaskUpdated) {
         guard !removedHistoryRuns.contains(TaskBook.run(session: brainSession, task: t.task_id)) else { return }
+        if t.state == "active" { dismissPointerMessage() }
         TaskBook.update(t, session: brainSession, mode: automaticInput ? "auto" : effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
@@ -2075,6 +2112,9 @@ final class AppState: ObservableObject {
         }
         saveHistory()
         demoProgress(t)
+        if let kind = t.reply_kind, let text = t.notes?.last, session?.replyTaskID == t.task_id {
+            offerPointerMessage(text, kind: kind, task: t.task_id)
+        }
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {

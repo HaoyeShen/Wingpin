@@ -517,3 +517,149 @@ import Testing
         #expect(model.displayOpacity == 0 && model.flight == nil && model.sparks.isEmpty)
     }
 }
+
+extension MotionRevocationTests {
+    @Test func holdCannotBorrowAnAimFromAnEarlierMapping() async throws {
+        let (s, _, recorder) = fixture()
+        defer { s.close() }
+        task(s, "drag", "active")
+        try deliver(s, [drive("aim", "move 23 40")], task: "drag")
+        try await waitFor { !s.busy }
+        let map = try #require(s.latest)
+        var moved = map
+        moved.display.x += 4
+        s.recordMapping(moved, seq: 2)
+        s.recordMapping(map, seq: 3)
+        func send(_ id: String, _ line: String, at seq: UInt32) async throws {
+            let command = WireCommand(cmdID: id, line: line, frameSeq: seq, mode: "drive")
+            try deliver(s, [command], task: "drag")
+            try await waitFor { !s.busy }
+        }
+        try await send("stale", "hold mouse", at: 3)
+        #expect(!recorder.log.contains { $0.0.kind == .mouseDown })
+        try await send("fresh", "move 23 40", at: 3)
+        try await send("down", "hold mouse", at: 3)
+        #expect(recorder.log.last?.0.kind == .mouseDown)
+        s.recordMapping(moved, seq: 4)
+        try await send("up", "release mouse", at: 3)
+        #expect(recorder.log.last?.0.kind == .mouseUp)
+        #expect(s.executor.held.isEmpty)
+    }
+}
+
+extension MotionRevocationTests {
+    @Test func sameAppAndPointDoNotAuthorizeAnotherWindow() {
+        let p = CGPoint(x:42,y:31)
+        let front = ProcessMouse.Hit(number:7,frame:CGRect(x:10,y:10,width:80,height:50))
+        let back = ProcessMouse.Hit(number:9,frame:CGRect(x:0,y:0,width:100,height:90))
+        var live: ProcessMouse.Hit? = front
+        let valid = ClientSession.windowCheck(pid:53,point:p,windows:[front,back]) { pid, pt in
+            #expect(pid == 53 && pt == p)
+            return live
+        }
+        #expect(valid())
+        live = .init(number:front.number,frame:front.frame.offsetBy(dx:1,dy:0))
+        #expect(!valid())
+        live = .init(number:11,frame:front.frame)
+        #expect(!valid())
+        live = back
+        #expect(!valid())
+        live = nil
+        #expect(!valid())
+        let outside = ClientSession.windowCheck(pid:53,point:.zero,windows:[front]) { _,_ in front }
+        #expect(!outside())
+        #expect(!ClientSession.windowCheck(pid:53,point:p,windows:[]) { _,_ in front }())
+    }
+
+    @Test func aPartialClickIsNeverMarkedSafeForReplay() {
+        let map = Mapping(shotW:320,shotH:220,display:DisplayGeometry(id:1,x:0,y:0,widthPt:320,heightPt:220,scale:1))
+        for count in [0, 1, 2] {
+            let poster = RecordingPoster()
+            let executor = Executor(mode:.drive,poster:poster)
+            executor.windowPermission = { _ in poster.log.count < count }
+            let result = executor.execute(.click(x:10,y:14,button:.left,count:1),mapping:map)
+            if count == 0 {
+                #expect(!result.ok && result.error == "stale_target" && result.via == "none")
+                #expect(poster.log.isEmpty && result.postedAt == nil)
+            } else if count == 1 {
+                #expect(!result.ok && result.error == "interrupted" && result.via == "hid-events")
+                #expect(poster.log.count == 1 && result.postedAt != nil)
+            } else {
+                #expect(result.ok)
+                #expect(poster.log.last?.0.kind == .mouseUp)
+            }
+            #expect(executor.held.isEmpty)
+        }
+    }
+}
+
+extension MotionRevocationTests {
+    @Test func holdingAndReleasingCannotRenewAnOldAim() {
+        let map = Mapping(shotW:100,shotH:100,display:DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1))
+        for duringHold in [true, false] {
+            let poster = RecordingPoster()
+            let executor = Executor(mode:.drive,poster:poster)
+            executor.pointerLocation = { (10.5,11.5) }
+            var matches = true
+            executor.windowPermission = { _ in matches }
+            #expect(executor.execute(.move(x:10,y:11),mapping:map).ok)
+            executor.windowPermission = nil
+            #expect(executor.execute(.holdMouse(button:.left),mapping:map).ok)
+            if duringHold { matches = false }
+            #expect(executor.execute(.releaseMouse,mapping:nil).ok)
+            matches = false
+            let next = executor.execute(.holdMouse(button:.left),mapping:map)
+            #expect(next.error == "stale_target" && !next.ok && next.postedAt == nil)
+            #expect(poster.log.map{ $0.0.kind } == [.mouseMove, .mouseDown, .mouseUp])
+            #expect(executor.held.isEmpty)
+        }
+    }
+
+    @Test func aPermissionChangeBetweenPointerLookupAndPressCannotPostMouseDown() {
+        let map = Mapping(shotW:100,shotH:100,display:DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1))
+        let poster = RecordingPoster()
+        let executor = Executor(mode:.drive,poster:poster)
+        var matches = true
+        executor.windowPermission = { _ in matches }
+        #expect(executor.execute(.move(x:10,y:11),mapping:map).ok)
+        executor.windowPermission = nil
+        executor.pointerLocation = {
+            matches = false
+            return (10.5,11.5)
+        }
+        let refusal = executor.execute(.holdMouse(button:.left),mapping:map)
+        #expect(!refusal.ok && refusal.via == "none" && refusal.error == "stale_target")
+        #expect(executor.held.isEmpty && poster.log.count == 1)
+    }
+}
+
+extension MotionRevocationTests {
+    @Test func aNewHoldAfterDraggingRequiresTheEndWindow() throws {
+        let map = Mapping(shotW:100,shotH:100,display:DisplayGeometry(id:1,x:0,y:0,widthPt:100,heightPt:100,scale:1))
+        for changed in [false, true] {
+            let poster = RecordingPoster()
+            let executor = Executor(mode:.drive,poster:poster)
+            let end = CGPoint(x:81.5,y:72.5)
+            var checks: [CGPoint] = []
+            executor.windowPermission = { location in
+                guard let location else { return true }
+                checks.append(location)
+                return !changed || location != end
+            }
+            #expect(executor.execute(.drag(x1:10,y1:12,x2:81,y2:72),mapping:map).ok)
+            #expect(executor.held.isEmpty)
+            executor.windowPermission = nil
+            executor.pointerLocation = { (end.x, end.y) }
+            let count = poster.log.count
+            let down = executor.execute(.holdMouse(button:.left),mapping:map)
+            #expect(!checks.isEmpty && checks.allSatisfy { $0 == end })
+            if changed {
+                #expect(!down.ok && down.error == "stale_target" && poster.log.count == count)
+            } else {
+                #expect(down.ok)
+                #expect(executor.execute(.releaseMouse,mapping:map).ok)
+            }
+            #expect(executor.held.isEmpty)
+        }
+    }
+}

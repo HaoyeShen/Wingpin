@@ -6,14 +6,17 @@ import SwiftUI
 /// Transparent panel covering one screen at screen-saver level. Click-through
 /// everywhere except over a pill (stop, cancel, now): `OverlayController`
 /// turns mouse events on only while the pointer is over one. Never activates
-/// Wingpin. `sharingType = .none` keeps it out of ScreenCaptureKit unless the
-/// user lets the model see Wingpin.
+/// Wingpin. Only the controls panel can ever handle input. Recording uses
+/// a separate, non-interactive panel with no text or controls. The model's
+/// capture filter is independent of the system recorder's window policy.
 final class OverlayPanel: NSPanel {
     let displayID: CGDirectDisplayID
+    let pointerOnly: Bool
 
-    init(screen: NSScreen, displayID: CGDirectDisplayID) {
+    init(frame: CGRect, displayID: CGDirectDisplayID, pointerOnly: Bool = false) {
         self.displayID = displayID
-        super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        self.pointerOnly = pointerOnly
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .screenSaver
         isOpaque = false
         backgroundColor = .clear
@@ -23,14 +26,18 @@ final class OverlayPanel: NSPanel {
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        sharingType = .none
-        setFrame(screen.frame, display: false)
+        sharingType = pointerOnly ? .readOnly : .none
+        setFrame(frame, display: false)
     }
     /// Drive mode lets clicks through this window only while it ignores mouse events.
     override var ignoresMouseEvents: Bool {
-        didSet { OwnWindows.set(windowNumber, ignoresMouseEvents: ignoresMouseEvents) }
+        get { super.ignoresMouseEvents }
+        set {
+            super.ignoresMouseEvents = pointerOnly || newValue
+            OwnWindows.set(windowNumber, ignoresMouseEvents: super.ignoresMouseEvents)
+        }
     }
-    override var canBecomeKey: Bool { true }  // Esc on the confirmation pill
+    override var canBecomeKey: Bool { !pointerOnly }  // Esc on the confirmation pill
     override var canBecomeMain: Bool { false }
 
     /// Input Wingpin posted itself never reaches the pill: the agent cannot
@@ -58,8 +65,9 @@ struct PillFrameKey: PreferenceKey {
     }
 }
 
-/// Everything drawn on one screen: ink, trail, ripple, buddy, bubble, pill.
-struct OverlayRootView: View {
+/// The only view admitted to the recording panel. Never add labels, ink,
+/// notices, speech or confirmation UI here. Both modes use the same pose.
+struct PointerEffectsLayer: View {
     @ObservedObject var model: BuddyModel
     /// Quartz origin of this screen (global points, top-left).
     let origin: CGPoint
@@ -74,10 +82,8 @@ struct OverlayRootView: View {
         let center = Theme.Buddy.center(at: tip)
         let bounds = CGRect(origin: .zero, size: size)
         let onThisScreen = bounds.insetBy(dx: -60, dy: -60).contains(tip)
-        let ownsTip = bounds.contains(tip)
         ZStack(alignment: .topLeading) {
             Color.clear
-            if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
             if model.visible, model.showTrail, !pose.trail.points.isEmpty, !Theme.Motion.reduce {
                 AzureTrail(points:pose.trail.points.map(local),opacity:pose.trail.opacity)
             }
@@ -118,6 +124,36 @@ struct OverlayRootView: View {
                     .position(x: center.x + pose.shake, y: center.y)
                     .opacity(model.displayOpacity)
                     .allowsHitTesting(false)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Change where the pointer is drawn without replacing a live confirmation
+/// panel, resetting animation time, or starting another display link.
+final class PointerPresentation: ObservableObject {
+    @Published var separatePanel = false
+}
+
+struct OverlayRootView: View {
+    @ObservedObject var model: BuddyModel
+    let origin: CGPoint
+    let size: CGSize
+    @ObservedObject var presentation = PointerPresentation()
+
+    var body: some View {
+        let pose = model.pose
+        let tip = CGPoint(x: pose.tip.x - origin.x, y: pose.tip.y - origin.y)
+        let center = Theme.Buddy.center(at: tip)
+        let ownsTip = CGRect(origin: .zero, size: size).contains(tip)
+        ZStack(alignment: .topLeading) {
+            Color.clear
+            if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
+            if !presentation.separatePanel {
+                PointerEffectsLayer(model: model, origin: origin, size: size)
             }
             if model.visible, ownsTip, let b = model.presentedBubble {
                 let flip = center.x + 24 + 240 > size.width
@@ -264,6 +300,8 @@ public final class OverlayController {
         set { controlNotice.edge = newValue }
     }
     var panels: [OverlayPanel] = []
+    private(set) var pointerPanels: [OverlayPanel] = []
+    private let presentation = PointerPresentation()
     private var displayRects: [CGRect] = []
     private var link: CADisplayLink?
     private var watches: Set<AnyCancellable> = []
@@ -332,7 +370,7 @@ public final class OverlayController {
         model.requestFrame = nil
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         lastPill = nil
-        panels.forEach { $0.orderOut(nil) }
+        dismissPanels()
         OwnWindows.setTakingClicks([])
         OwnWindows.setTakingClicks([],source:"notice")
         noticeControls = []
@@ -342,33 +380,75 @@ public final class OverlayController {
     /// Let the model see Wingpin: include the overlay in screen capture.
     public func setVisibleToCapture(_ on: Bool) {
         visibleToCapture = on
-        panels.forEach { $0.sharingType = on ? .readOnly : .none }
+        panels.forEach { $0.sharingType = controlSharing }
     }
 
-    /// True when the user lets the model see Wingpin: then anything on the
-    /// pill can reach the model through a frame.
+    /// The explicit model setting. Recording never turns it on.
     public private(set) var visibleToCapture = false
 
-    /// Window numbers to exclude from capture by id (belt and braces).
-    public var windowNumbers: [Int] { panels.map(\.windowNumber) }
+    public var recordsPointer: Bool { presentation.separatePanel }
+    private var controlSharing: NSWindow.SharingType {
+        visibleToCapture && !recordsPointer ? .readOnly : .none
+    }
 
-    func rebuild() {
-        for p in panels {
+    /// Allow macOS screen recordings to see only the pointer effects.
+    /// The existing controls remain private and keep their focus and actions.
+    public func setRecordPointer(_ enabled: Bool) {
+        guard enabled != recordsPointer else { return }
+        presentation.separatePanel = enabled
+        guard showing else { return }
+        panels.forEach { $0.sharingType = controlSharing }
+        updatePointerPanels()
+    }
+
+    /// Window numbers to exclude from capture by id (belt and braces).
+    public var windowNumbers: [Int] { (panels + pointerPanels).map(\.windowNumber) }
+
+    private func retire(_ windows: [OverlayPanel]) {
+        for p in windows {
+            let number = p.windowNumber
             p.orderOut(nil)
-            OwnWindows.set(p.windowNumber, ignoresMouseEvents: false)  // the number may go to another window of ours
+            OwnWindows.set(number, ignoresMouseEvents: false)  // the number may be reused
         }
+    }
+
+    private func dismissPanels() {
+        retire(pointerPanels)
+        pointerPanels.removeAll()
+        retire(panels)
+        panels.removeAll()
         model.pillRect = nil
         model.pillDisplay = nil
         displayRects = []
         topInsets = []
+    }
+
+    private func updatePointerPanels() {
+        retire(pointerPanels)
+        pointerPanels.removeAll()
+        guard recordsPointer else { return }
+        pointerPanels = zip(panels, displayRects).map { controls, bounds in
+            let p = OverlayPanel(frame: controls.frame, displayID: controls.displayID, pointerOnly: true)
+            let layer = PointerEffectsLayer(model: model, origin: bounds.origin, size: bounds.size)
+            p.contentView = NSHostingView(rootView: layer.ignoresSafeArea())
+            p.order(.below, relativeTo: controls.windowNumber)
+            OwnWindows.set(p.windowNumber, ignoresMouseEvents: true)
+            return p
+        }
+    }
+
+    func rebuild() {
+        dismissPanels()
+        guard showing else { return }
         panels = NSScreen.screens.map { screen in
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
-            let p = OverlayPanel(screen: screen, displayID: id)
+            let p = OverlayPanel(frame: screen.frame, displayID: id)
+            p.sharingType = controlSharing
             let b = CGDisplayBounds(id)
             displayRects.append(b)
             let top = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
             topInsets.append(top)
-            let layer = OverlayRootView(model: model, origin: b.origin, size: b.size)
+            let layer = OverlayRootView(model: model, origin: b.origin, size: b.size, presentation: presentation)
                 .overlay(alignment:.top) { ControlNoticeLayer(notice:controlNotice,screenID:id,top:top) }
                 .ignoresSafeArea()
             let host = NSHostingView(rootView: layer)
@@ -377,6 +457,7 @@ public final class OverlayController {
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: p.ignoresMouseEvents)
             return p
         }
+        updatePointerPanels()
         if let current = controlNotice.display,
            !panels.contains(where: { $0.displayID == current }), let fallback = panels.first {
             controlNotice.follow(fallback.displayID)

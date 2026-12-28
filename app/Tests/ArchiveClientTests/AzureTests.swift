@@ -265,3 +265,87 @@ import Testing
         }
     }
 }
+
+extension AzureTests {
+    @Test func confirmedTimingPreservesTheCurveAndOnlyShortensLiveActions() {
+        for distance: Double in [4, 28, 140, 500, 800, 2000] {
+            let end = CGPoint(x:distance,y:distance/3)
+            let guide = Flight.plan(from:.zero,to:end,at:3)
+            let action = Flight.action(from:.zero,to:end,at:3)
+            #expect(guide.confirmed(at:3.02,interval:0.04) == guide)
+            for gap: Double in [-1, 0.091, 0.151, 10, .infinity, .nan] {
+                #expect(action.confirmed(at:3.02,interval:gap) == action)
+            }
+            #expect(action.confirmed(at:3.031,interval:0.042) == action)
+            for fraction: Double in [0, 0.01, 0.18, 0.5, 0.78, 0.96, 1.01] {
+                let now = 3 + action.duration*fraction
+                let f = action.confirmed(at:now,interval:0.037)
+                #expect(f.start == action.start && f.control == action.control && f.end == end)
+                #expect(f.duration <= action.duration)
+                #expect(f.pose(at:now).point == action.pose(at:now).point)
+                #expect(f.confirmed(at:now+0.01,interval:0.037) == f || f == action)
+                var previous = Double.infinity
+                var monotone = true
+                for i in 0...100 {
+                    let p = f.pose(at: 3 + f.duration * Double(i)/100).point
+                    let d = hypot(p.x-end.x, p.y-end.y)
+                    if !d.isFinite || d > previous+0.00001 { monotone = false }
+                    previous = d
+                }
+                #expect(monotone && previous < 0.0001)
+            }
+        }
+    }
+
+    @MainActor @Test func onlyASecondConfirmedClickCanRetimeTheTip() throws {
+        guard !Theme.Motion.reduce, Theme.Buddy.speed != .slow else { return }
+        for kind in ["confirmed","failed","dry","batch","preview","ended","motion","double","same","gap"] {
+            let m = BuddyModel()
+            m.beginExecution()
+            m.visible = true
+            let p = CGPoint(x:60, y:40)
+            let q = kind == "same" ? p : CGPoint(x:110,y:40)
+            m.postedMotion(.zero,at:BuddyModel.now,began:true)
+            let single = Command.pressElement(n:1)
+            m.fly(to:p,rippleOnLanding:false,action:true)
+            let first = try #require(m.flight)
+            m.didExecute(single,result:ExecOutcome(ok:true,via:"ax-press",cursor:p))
+            #expect(m.flight == first)
+            if kind == "ended" { m.endExecution(); m.beginExecution() }
+            if kind == "motion" { m.postedMotion(.zero,at:BuddyModel.now,began:true) }
+            if kind == "gap" { m.breakClickSeries() }
+            if kind == "preview" { m.preview(to:q) }
+            else { m.fly(to:q,rippleOnLanding:false,action:true) }
+            let original = try #require(m.flight)
+            m.didExecute(kind == "double" ? .double(x:110,y:40) : single,
+                result:ExecOutcome(ok:kind != "failed",via:kind == "dry" ? "dry-run" : "ax-press",cursor:q),
+                batchSize:kind == "batch" ? 2 : 1)
+            let after = try #require(m.flight)
+            if kind == "confirmed" { #expect(after.duration < original.duration) }
+            else { #expect(after == original) }
+            m.endExecution()
+            #expect(m.flight == nil)
+        }
+    }
+}
+
+extension AzureTests {
+    @Test func shorterPressRequiresAnUnmodifiedBoundLocalVideoClick() {
+        let up = OSEvent(.mouseUp)
+        for game in [false, true] {
+            let ordinary = game ? 0.017 : 0.026
+            func dwell(_ event: OSEvent, _ whereTo: PostTarget, _ verified: Bool) -> Double {
+                CGEventPoster.buttonDwell(release: event, target: whereTo, verifiedWindow: verified, game: game)
+            }
+            #expect(dwell(up, .process(23), true) == 0.0005)
+            #expect(dwell(up, .system, true) == ordinary)
+            #expect(dwell(up, .process(0), true) == ordinary)
+            #expect(dwell(up, .process(23), false) == ordinary)
+            for event in [OSEvent(.mouseDown), OSEvent(.mouseDrag), OSEvent(.mouseUp, button: .right),
+                          OSEvent(.mouseUp, button: .middle), OSEvent(.mouseUp, clickState: 2),
+                          OSEvent(.mouseUp, flags: 1)] {
+                #expect(dwell(event, .process(23), true) == ordinary)
+            }
+        }
+    }
+}

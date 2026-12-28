@@ -38,6 +38,14 @@ def run(binary, scenario, n, warmup):
         assert i == len(sent) and i <= 3 and request["model"] == "gpt-6-luna"
         parts = request["messages"][-1]["content"]
         assert [p["image_url"]["url"] for p in parts if p["type"] == "image_url"] == [images[i]]
+        system = request["messages"][0]["content"]
+        if browser:
+            assert "不调用工具" in system and "禁止点击联想项、切前台" in system
+            assert "press cmd+f" not in system
+        else:
+            assert all(key in system for key in ("press cmd+a", "press cmd+f", "press cmd+z",
+                                                 "press cmd+shift+z", "press shift+tab"))
+            assert "仅共享一个应用" in system and "禁止跨应用或系统快捷键" in system
         sizes.append(len(request["messages"][0]["content"].encode()))
         if scenario == "ax":
             assert fixture["tab_ids"](request)

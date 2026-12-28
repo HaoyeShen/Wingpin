@@ -1,3 +1,4 @@
+import ArchiveCore
 import CoreGraphics
 import Foundation
 
@@ -9,6 +10,44 @@ public enum OwnWindows {
     private static let lock = NSLock()
     private static var clickThrough: Set<Int> = []
     private static var takingClicks: [String: [CGRect]] = [:]
+
+    // A non-activating panel can still appear in ScreenCaptureKit output.
+    // Keep its bounds for in-flight frames even after the panel has closed.
+    private static var privatePanels: [String: CGRect] = [:]
+    private static var retiredPanels: [(CGRect, UInt64)] = []
+
+    public static func setReplyPanel(_ rect: CGRect?) {
+        setPrivatePanel(rect, source: "task-reply")
+    }
+
+    public static func setRecordingPanel(_ rect: CGRect?) {
+        setPrivatePanel(rect, source: "local-recording")
+    }
+
+    private static func setPrivatePanel(_ rect: CGRect?, source: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard rect != privatePanels[source] else { return }
+        if let prior = privatePanels[source] {
+            let now = DispatchTime.now().uptimeNanoseconds
+            retiredPanels.removeAll { now > $0.1 + 5_000_000_000 }
+            retiredPanels.append((prior, now + 50_000_000))
+        }
+        privatePanels[source] = rect
+        takingClicks[source] = rect.map { [$0] } ?? []
+    }
+
+    static func replyMasks(at captured: Double?, clock: SessionClock) -> [CGRect] {
+        lock.lock()
+        defer { lock.unlock() }
+        let earliest = captured ?? max(0, clock.now() - 5)
+        var masks = retiredPanels.compactMap { rect, until -> CGRect? in
+            guard let cutoff = clock.at(uptimeNanos: until), earliest <= cutoff else { return nil }
+            return rect
+        }
+        masks.append(contentsOf: privatePanels.values)
+        return masks
+    }
 
     /// Record whether window `number` ignores mouse events right now.
     public static func set(_ number: Int, ignoresMouseEvents: Bool) {

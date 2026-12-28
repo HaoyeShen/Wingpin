@@ -133,7 +133,22 @@ import UniformTypeIdentifiers
         let w = mapping.shotW, h = mapping.shotH
         s.sendFrame(CapturedFrame(jpeg: try jpeg(width: w, height: h), seq: 1, ts: s.clock.now(), width: w, height: h,
                                   display: region, changedRect: [0, 0, w, h], cropped: true, windows: 1))
-        s.publishTable(seq: 1, mapping: mapping, entries: entries, truncated: truncated)
+        let source = ScreenCapturer(options: s.configCapture(), clock: s.clock) { _ in }
+        source.bound = try #require(ProcessIdentity.of(app.processIdentifier))
+        s.capturer = source
+        let stale = try #require(s.elementTableRequest(seq: 1, mapping: mapping))
+        s.heldFrames(.focusedUnknown, since: s.clock.now())
+        s.heldFrames(nil, since: 0)
+        s.publishTable(stale, entries: entries, truncated: truncated)
+        #expect(s.tables.latest == nil)
+
+        // The Hub waits for a new image after privacy resumes. Keep that
+        // requirement in the synthetic fixture as well.
+        s.sendFrame(CapturedFrame(jpeg: try jpeg(width: w, height: h), seq: 2, ts: s.clock.now(), width: w, height: h,
+                                  display: region, changedRect: [0, 0, w, h], cropped: true, windows: 1))
+        let request = try #require(s.elementTableRequest(seq: 2, mapping: mapping))
+        s.publishTable(request, entries: entries, truncated: truncated)
+        #expect(s.tables.latest != nil)
         try await Task.sleep(nanoseconds: 200_000_000)
         s.sendText("where do I search")
         await waitUntil(15) { finished }

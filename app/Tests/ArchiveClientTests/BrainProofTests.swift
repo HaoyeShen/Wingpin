@@ -119,6 +119,49 @@ import Testing
         s.close()
     }
 
+    @MainActor @Test func onlyAnActiveVerifiedTurnCanInviteAReply() throws {
+        for owner in [false, true] {
+            let (s, sent) = session(owner: owner)
+            defer { s.close() }
+            s.opened()
+            if owner {
+                s.handle(created(proof: try #require(s.expectedBrainProof)))
+            } else {
+                s.handle(created(proof: nil))
+            }
+            var seen: [String] = []
+            s.events.task = { if $0.reply_kind != nil { seen.append($0.task_id) } }
+            func update(_ id: String, _ state: String, _ kind: TaskUpdated.ReplyKind? = nil) throws {
+                let task = TaskUpdated(taskID: id, state: state, title: "fixture", notes: ["choose"], replyKind: kind)
+                s.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: try JSONValue.from(task)))
+            }
+            try update("0", "stopped", .question)
+            try update("1", "active")
+            try update("1", "failed", .question)
+            try update("2", "active")
+            try update("2", "stopped")
+            #expect(seen.isEmpty && s.replyTaskID == nil)
+            try update("3", "active")
+            try update("3", "stopped", .question)
+            try update("3", "stopped", .question)
+            #expect(seen == (owner ? ["3"] : []))
+            #expect(s.replyTaskID == (owner ? "3" : nil))
+            #expect(!s.replyToTask("3", text: "offline"))
+            s.heldFrames(.noBounds, since: 1)
+            s.heldFrames(nil, since: 0)
+            #expect(s.replyTaskID == nil)
+            try update("4", "active")
+            try update("4", "done", .answer)
+            #expect(s.replyTaskID == (owner ? "4" : nil))
+            try update("5", "active")
+            #expect(s.replyTaskID == nil)
+            s.userPause()
+            try update("5", "stopped", .question)
+            #expect(!s.replyToTask("5", text: "late") && s.stopped && s.replyTaskID == nil)
+            #expect(!sent.value.contains { $0.type == EventType.inputTextAppend || $0.type == EventType.confirmReply })
+        }
+    }
+
     @MainActor @Test func aListenerThatNeverAnswersIsClosed() async throws {
         let (s, sent) = session(owner: true)
         var why: String?

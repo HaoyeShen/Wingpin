@@ -159,7 +159,10 @@ public final class BuddyModel: ObservableObject {
 
     func beginExecution() {
         dismissPause()
-        if pointerActivity != .executing { setAdditionalTips([]) }
+        if pointerActivity != .executing {
+            lastReceipt = nil
+            setAdditionalTips([])
+        }
         pointerActivity = .executing
     }
 
@@ -171,6 +174,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     func endExecution(paused: Bool = false) {
+        lastReceipt = nil
         // Freeze at the last rendered position. Do not finish a planned flight
         // or trace after the user has received the terminal task update.
         // A speculative preview was never a real input location.
@@ -225,6 +229,7 @@ public final class BuddyModel: ObservableObject {
     public var onConfirm: ((String, Bool) -> Void)?
 
     var flight: Flight?
+    private var lastReceipt: (point: CGPoint, time: Double)?
     private var landing: [(time: Double, arrived: () -> Void, cancel: (() -> Void)?)] = []
     var velocity = CGPoint.zero
     var lastAdvance: Double = 0
@@ -238,6 +243,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     func rehome() {
+        lastReceipt = nil
         setAdditionalTips([])
         history.reset()
         flight = nil
@@ -530,26 +536,45 @@ public final class BuddyModel: ObservableObject {
         clickRipple(at:p)
     }
 
+    func breakClickSeries() { lastReceipt = nil }
+
     // A successful executor result, including a distinct hollow dry-run
     // marker. Movement, scrolling and safety previews cannot fake a click.
     func didExecute(_ command: Command, result: ExecOutcome, batchSize: Int = 1) {
-        guard pointerActivity != .ended, result.ok, let p = result.cursor else { return }
+        guard pointerActivity != .ended, result.ok, let p = result.cursor else {
+            lastReceipt = nil
+            return
+        }
         let count: Int
         switch command {
         case .click(_,_,_,let n): count = n
         case .double: count = 2
         case .pressElement: count = 1
-        default: return
+        default:
+            lastReceipt = nil
+            return
+        }
+        let time = Self.now
+        if count == 1, batchSize == 1, result.via != "dry-run",
+           pointerActivity == .executing, visible, !Theme.Motion.reduce,
+           !previewing, !flightRipples, !isDragging, landing.isEmpty, tracePath == nil {
+            if let prior = lastReceipt, prior.point != p, let current = flight, current.end == p {
+                flight = current.confirmed(at: time, interval: time - prior.time)
+            }
+            lastReceipt = (p, time)
+        } else {
+            lastReceipt = nil
         }
         // A normal single action keeps the historical six-spark budget. A
         // confirmed multi-point batch can show up to three pulses per target.
-        pulse(at: p, time: Self.now, simulation: result.via == "dry-run", count: count,
+        pulse(at: p, time: time, simulation: result.via == "dry-run", count: count,
               limit: max(Self.sparkLimit, 3 * min(batchSize, 32)))
     }
 
     /// Only the executor may feed streamed motion. Re-starting an easing
     /// curve for every move would leave the tip stranded during a 60 Hz drag.
     func postedMotion(_ point:CGPoint, at now:Double, began:Bool=false) {
+        lastReceipt = nil
         guard pointerActivity != .ended, point.x.isFinite, point.y.isFinite else { return }
         beforePreview = nil
         requestFrame?()

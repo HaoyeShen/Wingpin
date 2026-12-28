@@ -9,6 +9,57 @@ import Testing
 /// companion flies alongside instead of holding the action until it lands (#70).
 /// Offline: dry-run records the click and posts nothing, and the overlay is never shown.
 @Suite(.serialized) struct FlightDispatchTests {
+    @MainActor @Test func revocationRejectsOldCoordinatesInSingleAndBatchedCommands() async throws {
+        for reason in ["stopped", "held", "replaced", "unreported", "sameGeometry"] {
+            let (s, _) = session()
+            let map = try #require(s.frames[1])
+            let source = ScreenCapturer(options: s.configCapture(), clock: s.clock) { _ in }
+            s.capturer = source
+            s.recordMapping(map, seq: 1)
+            let issued = s.elementPermission()
+            #expect(issued())
+            switch reason {
+            case "stopped": source.stop()
+            case "held":
+                s.heldFrames(.focusedUnknown, since: 0)
+                s.heldFrames(nil, since: 1)
+            case "replaced":
+                s.capturer = ScreenCapturer(options: s.configCapture(), clock: s.clock) { _ in }
+            default:
+                // The capturer invalidates preview on the first held frame.
+                // Don't run any main-queue callback or wait for hold reporting.
+                source.send(Data([1]), width: map.shotW, height: map.shotH, changed: nil,
+                            area: map.display, windows: 1)
+                source.secureFields = { _ in .hold(.focusedUnknown) }
+                #expect(source.maskFields(.app(123)) == nil)
+                #expect(s.framesHeld == nil)
+                #expect(source.holdReported == nil)
+                if reason == "sameGeometry" { s.recordMapping(map, seq: 2) }
+            }
+            #expect(!issued())
+            var results: [ExecOutcome] = []
+            s.events.commandDone = { _, out in results.append(out) }
+            s.queue = [WireCommand(cmdID: "one", line: "click 100 100", frameSeq: 1, mode: "dry-run")]
+            s.pump()
+            await waitUntil { results.count == 1 }
+            s.queue = ["click 100 100", "click 125 125"].enumerated().map {
+                WireCommand(cmdID: "pair-\($0.offset)", line: $0.element, frameSeq: 1, mode: "dry-run")
+            }
+            s.pump()
+            await waitUntil { results.count == 3 }
+            try #require(results.count == 3)
+            #expect(results.allSatisfy { !$0.ok && $0.error == "stale_target" && $0.planned.isEmpty })
+            #expect(s.executor.postedCount == 0)
+            if reason != "stopped" {
+                s.recordMapping(map, seq: 3)
+                s.queue = [WireCommand(cmdID: "resume", line: "click 150 150", frameSeq: 3, mode: "dry-run")]
+                s.pump()
+                await waitUntil { results.count == 4 }
+                #expect(results.count == 4 && results.last?.ok == true)
+            }
+        }
+    }
+
     static let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 1)
 
     func waitUntil(_ timeout: Double = 2, _ cond: () -> Bool) async {

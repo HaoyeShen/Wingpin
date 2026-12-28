@@ -148,6 +148,13 @@ private:
         ecu::safety::SafetyGate safety;
         int64_t next_task_id = 1;
         int64_t planner_task_id = 0;  // Bound to task_cancel under state_mu.
+        // Private, single-use continuation. Never added to the MCP task store.
+        struct Dialogue {
+            std::string task, provider, mode;
+            std::vector<std::pair<std::string, std::string>> turns;
+            bool form_only = false;
+        };
+        std::optional<Dialogue> reply;
         std::vector<ecu::json::Value> tasks;
         // A stopped task never borrows the cancellation flag of its successor.
         std::shared_ptr<std::atomic_bool> task_cancel = std::make_shared<std::atomic_bool>(false);
@@ -266,7 +273,8 @@ private:
                                                                     std::chrono::steady_clock::time_point::max(),
                                                                 double captured_after = -1,
                                                                 std::optional<uint64_t> after_seq = std::nullopt,
-                                                                PlannedFrame* plan = nullptr);
+                                                                PlannedFrame* plan = nullptr,
+                                                                bool after_app_launch = false);
 
     int64_t start_task_on_session(const std::shared_ptr<Session>& s,
                                   const std::string& text,
@@ -275,10 +283,13 @@ private:
                                   const std::string& origin,
                                   int max_turns = 0,
                                   int max_seconds = 0,
-                                  int max_consecutive_refusals = 0);
+                                  int max_consecutive_refusals = 0,
+                                  bool local_input = false,
+                                  const std::string& reply_to = {});
 
     void stop_active_tasks(const std::shared_ptr<Session>& s, const std::string& state = "stopped");
-    void emit_task_updated(const std::shared_ptr<Session>& s, const ecu::json::Value& task);
+    void emit_task_updated(const std::shared_ptr<Session>& s, const ecu::json::Value& task,
+                           const std::string& reply_kind = {});
 
     std::string next_cmd_id(Session& s);
     std::string verify_owner_proof(ecu::json::Value& data);

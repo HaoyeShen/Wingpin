@@ -464,6 +464,8 @@ public struct InputNack: Codable, Equatable, Sendable {
 /// it never becomes a remembered task or preference. Absent = typed by the user.
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
+    /// A one-use, same-session reply. Never fall back to an independent request.
+    public var reply_to: String?
     public var replay: Bool?
     public var routine_only: Bool? = nil
     /// Explicit built-in provider spec used when executing concurrently alongside MCP.
@@ -471,8 +473,10 @@ public struct InputTextAppend: Codable, Equatable, Sendable {
     /// The app's on-device transcript of a push to talk the brain could not
     /// transcribe: handled as speech (docs/PROTOCOL.md).
     public var spoken: Bool? = nil
-    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil, provider: String? = nil) {
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil, provider: String? = nil,
+                replyTo: String? = nil) {
         self.text = text
+        self.reply_to = replyTo
         self.replay = replay
         self.spoken = spoken
         self.provider = provider
@@ -786,6 +790,8 @@ public struct NamedRoutine: Codable, Equatable, Sendable {
 }
 
 public struct TaskUpdated: Codable, Equatable, Sendable {
+    public enum ReplyKind: String, Codable, Sendable { case question, answer }
+    public var reply_kind: ReplyKind?
     public var routine: RoutinePlan? = nil
     public var task_id: String
     public var state: String
@@ -794,7 +800,9 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
     /// "user" when the user started it (typed, spoken, re-activated); "model"
     /// for a task the model added. Memory keeps only "user" tasks.
     public var origin: String?
-    public init(taskID: String, state: String, title: String, notes: [String]? = nil, origin: String? = nil) {
+    public init(taskID: String, state: String, title: String, notes: [String]? = nil,
+                origin: String? = nil, replyKind: ReplyKind? = nil) {
+        self.reply_kind = replyKind
         self.task_id = taskID
         self.state = state
         self.title = title
@@ -824,6 +832,7 @@ public struct TaskUpdated: Codable, Equatable, Sendable {
             notes = nil
         }
         origin = try? c.decode(String.self, forKey: .origin)
+        reply_kind = try? c.decode(ReplyKind.self, forKey: .reply_kind)
         routine = try? c.decode(RoutinePlan.self, forKey: .routine)
     }
 }

@@ -21,9 +21,11 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -57,7 +59,19 @@ public:
     }
 
     int port() const { return port_; }
+    int calls() const { return calls_.load(); }
     std::string base_url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/v1"; }
+    void set_script(std::vector<std::string> replies) {
+        std::lock_guard<std::mutex> lk(script_mu_);
+        script_ = std::move(replies);
+        script_idx_ = 0;
+        seen_reqs_.clear();
+    }
+    void set_reject_thinking_once(bool v) { reject_thinking_once_.store(v); }
+    std::vector<std::string> seen_reqs() {
+        std::lock_guard<std::mutex> lk(script_mu_);
+        return seen_reqs_;
+    }
 
 private:
     void serve() {
@@ -90,22 +104,16 @@ private:
                 }
             }
             if (!req.empty()) {
-                if (req.find("\"model\":\"custom-strict\"") != std::string::npos &&
-                    req.find("\"max_tokens\"") != std::string::npos) {
-                    std::string body = "{\"error\":{\"message\":\"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.\"}}";
-                    std::ostringstream oss;
-                    oss << "HTTP/1.1 400 Bad Request\r\n"
-                        << "Content-Type: application/json\r\n"
-                        << "Content-Length: " << body.size() << "\r\n"
-                        << "Connection: close\r\n\r\n"
-                        << body;
-                    std::string resp = oss.str();
-                    ::send(cfd, resp.data(), resp.size(), 0);
-                    ::close(cfd);
-                    continue;
+                if (req.find("/v1/messages") != std::string::npos) {
+                    assert(req.find("\"max_tokens\":800") != std::string::npos);
+                } else {
+                    assert(req.find("\"max_tokens\"") == std::string::npos);
+                    assert(req.find("\"max_completion_tokens\"") == std::string::npos);
+                    assert(req.find("\"max_output_tokens\"") == std::string::npos);
+                    assert(req.find("\"maxOutputTokens\"") == std::string::npos);
+                    assert(req.find("\"num_predict\"") == std::string::npos);
                 }
                 if (req.find("\"model\":\"gpt-5\"") != std::string::npos) {
-                    assert(req.find("\"max_completion_tokens\"") != std::string::npos);
                     assert(req.find("\"max_tokens\"") == std::string::npos);
                     assert(req.find("\"temperature\"") == std::string::npos);
                     assert(req.find("\"detail\":\"high\"") != std::string::npos);
@@ -115,8 +123,69 @@ private:
                     assert(req.find("\"temperature\":0") != std::string::npos);
                 }
                 int turn = ++calls_;
+                {
+                    std::lock_guard<std::mutex> lk(script_mu_);
+                    seen_reqs_.push_back(req);
+                }
+                if (reject_thinking_once_.load() && req.find("\"thinking\"") != std::string::npos) {
+                    reject_thinking_once_.store(false);
+                    const std::string body = R"({"error":{"message":"unsupported parameter: thinking"}})";
+                    std::ostringstream oss400;
+                    oss400 << "HTTP/1.1 400 Bad Request\r\n"
+                           << "Content-Type: application/json\r\n"
+                           << "Content-Length: " << body.size() << "\r\n"
+                           << "Connection: close\r\n\r\n"
+                           << body;
+                    const std::string r400 = oss400.str();
+                    ::send(cfd, r400.data(), r400.size(), 0);
+                    ::close(cfd);
+                    continue;
+                }
                 std::string sse;
-                if (req.find("\"model\":\"incomplete-test\"") != std::string::npos) {
+                {
+                    std::lock_guard<std::mutex> lk(script_mu_);
+                    if (!script_.empty()) {
+                        const std::string r = script_idx_ < script_.size() ? script_[script_idx_++] : "done \"ok\"";
+                        sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":" + ecu::json::dump(Value(r + "\n")) + "},\"finish_reason\":\"stop\"}]}\n\n"
+                              "data: [DONE]\n\n";
+                    }
+                }
+                if (!sse.empty()) {
+                } else if (req.find("\"model\":\"deepseek-flash\"") != std::string::npos) {
+                    assert(req.find("PRIVATE_THOUGHT") == std::string::npos);
+                    assert(req.find("INVALID_ACTION") == std::string::npos);
+                    const auto has = [&](const char* str) { return req.find(str) != std::string::npos; };
+                    if (turn == 2 && has("ds-recover")) {
+                        assert(has("上一次模型响应中断"));
+                        sse = R"(data: {"choices":[{"index":0,"delta":{"content":"do"}}]})" "\n\n"
+                              R"(data: {"choices":[{"index":0,"delta":{"content":"ne \"ok\""},"finish_reason":"stop"}]})" "\n\n";
+                    } else {
+                        sse = R"(data: {"choices":[{"index":0,"delta":{"reasoning_content":"PRIVATE_THOUGHT"},"finish_reason":null}]})" "\n\n"
+                              R"(data: {"choices":[{"index":0,"delta":{"content":"click 42 8\nsay \"INVALID_ACTION\"\n"}}]})" "\n\n";
+                        if (has("ds-refusal")) {
+                            sse += R"(data: {"choices":[{"delta":{"refusal":"secret"},"finish_reason":"stop"}]})" "\n\n";
+                        } else if (has("ds-mixed")) {
+                            sse += R"(data: {"choices":[{"delta":{"refusal":"secret"},"finish_reason":"length"}]})" "\n\n";
+                        } else if (has("ds-partial")) {
+                            sse += "data: [DONE]\n\n";
+                        } else if (has("ds-index")) {
+                            sse += R"(data: {"choices":[{"index":1,"delta":{},"finish_reason":"stop"}]})" "\n\n";
+                        } else if (has("ds-delta")) {
+                            sse += R"(data: {"choices":[{"delta":false,"finish_reason":"stop"}]})" "\n\n";
+                        } else if (has("ds-bad-finish")) {
+                            sse += R"(data: {"choices":[{"delta":{},"finish_reason":0}]})" "\n\ndata: [DONE]\n\n";
+                        } else if (has("ds-multiple")) {
+                            sse += R"(data: {"choices":[{"delta":{},"finish_reason":"stop"},{"delta":{}}]})" "\n\n";
+                        } else if (has("ds-invalid")) {
+                            sse += "data: {bad\n\n";
+                        } else if (!has("ds-eof")) {
+                            std::string reason = has("ds-busy") ? "insufficient_system_resource" :
+                                has("ds-filter") ? "content_filter" : has("ds-aborted") ? "aborted" :
+                                has("ds-tool") ? "tool_calls" : has("ds-unknown") ? "PRIVATE_THOUGHT" : "length";
+                            sse += "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"" + reason + "\"}]}\n\n";
+                        }
+                    }
+                } else if (req.find("\"model\":\"incomplete-test\"") != std::string::npos) {
                     sse = R"(data: {"choices":[{"delta":{"content":"click 42 8"}}]})" "\n\n";
                 } else if (req.find("\"model\":\"refused-test\"") != std::string::npos) {
                     sse = R"(data: {"choices":[{"delta":{"content":"click 42 8"},"finish_reason":"length"}]})" "\n\n";
@@ -182,6 +251,11 @@ private:
 
     int fd_ = -1;
     int port_ = 0;
+    std::mutex script_mu_;
+    std::vector<std::string> script_;
+    std::vector<std::string> seen_reqs_;
+    size_t script_idx_ = 0;
+    std::atomic<bool> reject_thinking_once_{false};
     std::atomic<bool> stop_{false};
     std::atomic<int> calls_{0};
     std::thread th_;
@@ -366,9 +440,21 @@ void test_planner_sse_backends() {
         const auto normal = build_system_prompt(1024, 640, "background", {}, &form);
         assert(normal.find("press #N") != std::string::npos && normal.find("press return") != std::string::npos);
         assert(normal.find("Chrome") == std::string::npos && normal.find("drive ") == std::string::npos);
+#ifdef __APPLE__
+        for (const auto* shortcut : {"press cmd+a", "press cmd+f", "press cmd+z", "press cmd+shift+z", "press shift+tab", "press shift+left", "press shift+right"}) {
+            assert(normal.find(shortcut) != std::string::npos);
+            assert(isolated.find(shortcut) != std::string::npos);
+        }
+#endif
         const auto guide = build_system_prompt(1024, 640, "guide", {}, &form);
         assert(guide.find("point X Y") != std::string::npos && guide.find("不执行输入") != std::string::npos);
         assert(guide.find("click X Y") == std::string::npos && guide.find("press #N") == std::string::npos);
+        assert(guide.find("press cmd+a") == std::string::npos);
+#ifdef __APPLE__
+        assert(guide.find("⌘⇧Z") != std::string::npos);
+        assert(guide.find("press shift+left") == std::string::npos);
+        assert(normal.find("状态未知或部分选中时勿猜") != std::string::npos);
+#endif
     }
     assert(executed.size() == 2 && executed[0] == "click 42 84" && executed[1] == "wait 10");
 
@@ -515,7 +601,7 @@ void test_planner_sse_backends() {
         assert(!err.empty() && dispatched == 0);
     }
 
-    // Proactive max_completion_tokens for openai:gpt-5
+    // Strict models omit both optional token limits and temperature.
     {
         auto spec_g5 = ecu::planner::resolve_provider("openai:gpt-5");
         std::vector<std::string> lines5;
@@ -527,7 +613,7 @@ void test_planner_sse_backends() {
         assert(!lines5.empty() && lines5[0] == "done \"strict ok\"");
     }
 
-    // Reactive HTTP 400 retry swapping max_tokens -> max_completion_tokens for custom relay
+    // A strict relay also receives neither optional output limit.
     {
         auto spec_strict = ecu::planner::resolve_provider("openrouter:custom-strict");
         spec_strict.base_url = srv.base_url();
@@ -540,6 +626,46 @@ void test_planner_sse_backends() {
         assert(err.empty());
         assert(!lines_strict.empty() && lines_strict[0] == "done \"strict ok\"");
     }
+
+    // Never release pre-termination output. Only a clean, independently
+    // observed turn may act after a transient DeepSeek interruption.
+    for (const auto& [scenario, diagnostic, count] : std::vector<std::tuple<std::string, std::string, int>>{
+        {"ds-recover ds-length", "", 2}, {"ds-recover ds-busy", "", 2},
+        {"ds-length", "长度", 2}, {"ds-busy", "繁忙", 2}, {"ds-filter", "过滤", 1},
+        {"ds-refusal", "拒绝", 1}, {"ds-aborted", "中止", 1}, {"ds-tool", "工具调用", 1},
+        {"ds-partial", "缺少", 1}, {"ds-index", "序号", 1}, {"ds-delta", "格式", 1},
+        {"ds-bad-finish", "格式", 1}, {"ds-multiple", "多份", 1}, {"ds-mixed", "拒绝", 1},
+        {"ds-unknown", "未知", 1}, {"ds-eof", "正常结束", 1}, {"ds-invalid", "格式", 1}}) {
+        MockSSEServer ds;
+        ::setenv("DEEPSEEK_BASE_URL", ds.base_url().c_str(), 1);
+        ::setenv("DEEPSEEK_API_KEY", "fixture", 1);
+        auto request = req;
+        request.provider_spec = "deepseek:deepseek-flash";
+        request.text = scenario;
+        request.max_turns = 4;
+        auto local = host;
+        int obs = 0, refreshed = 0;
+        local.require_new_frame = [&](uint64_t seq) { assert(seq == 1); ++refreshed; };
+        local.observe = [&](std::string&) {
+            auto frame = snap;
+            frame.seq = ++obs;
+            return std::optional(frame);
+        };
+        local.on_say = [](const std::string&) { assert(false); };
+        local.execute_line = [](const auto&, const auto&, const auto&, const auto*) {
+            assert(false);
+            return ecu::planner::ActionReply{};
+        };
+        std::atomic<bool> ds_cancel{false};
+        const auto response = ecu::planner::run_task_loop(request, local, ds_cancel);
+        assert(ds.calls() == count && obs == count && refreshed == count - 1);
+        assert(response.error.find("PRIVATE_THOUGHT") == std::string::npos);
+        assert(response.error.find("INVALID_ACTION") == std::string::npos);
+        if (diagnostic.empty()) assert(response.status == "done" && response.summary == "ok" && response.reply_kind == "answer");
+        else assert(response.status == "error" && response.reply_kind.empty() && response.error.find(diagnostic) != std::string::npos);
+    }
+    ::unsetenv("DEEPSEEK_BASE_URL");
+    ::unsetenv("DEEPSEEK_API_KEY");
 
     // Gemini CLI harness resolution and offline mock execution
     {
@@ -576,11 +702,209 @@ void test_planner_sse_backends() {
 
 }  // namespace
 
+void test_compound_macros_and_thinking() {
+    MockSSEServer srv;
+    ::setenv("OPENAI_API_KEY", "test-key", 1);
+    ::setenv("OPENAI_BASE_URL", srv.base_url().c_str(), 1);
+    ::setenv("DEEPSEEK_API_KEY", "test-ds", 1);
+    ::setenv("DEEPSEEK_BASE_URL", srv.base_url().c_str(), 1);
+
+    auto make_frame = [](const std::string& app, bool app_only, bool addr_guard = false) {
+        ecu::planner::FrameSnapshot s;
+        s.seq = 1;
+        s.width = 1280;
+        s.height = 800;
+        s.jpeg_b64 = "/9j/4AAQSkZJRg==";
+        s.target_app = app;
+        s.changed = true;
+        s.app_only = app_only;
+        s.browser_address_guard = addr_guard;
+        return s;
+    };
+
+    // Prompt checks
+    {
+        auto chrome = make_frame("Chrome", true);
+        const auto normal = ecu::planner::build_system_prompt(1280, 800, "auto", {}, &chrome, false);
+        for (const auto* tok : {"click_type", "click_type_enter", "replace_text", "find_text", "goto_url", "new_tab_url", "press cmd+l"}) {
+            assert(normal.find(tok) != std::string::npos);
+        }
+        const auto fill_only = ecu::planner::build_system_prompt(1280, 800, "auto", {}, &chrome, true);
+        for (const auto* tok : {"click_type", "replace_text", "find_text"}) {
+            assert(fill_only.find(tok) != std::string::npos);
+        }
+        for (const auto* tok : {"click_type_enter", "goto_url", "new_tab_url"}) {
+            assert(fill_only.find(tok) == std::string::npos);
+        }
+        const auto guide = ecu::planner::build_system_prompt(1280, 800, "guide", {}, &chrome, false);
+        assert(guide.find("goto_url") == std::string::npos && guide.find("click_type") == std::string::npos);
+    }
+
+    auto run_script = [&](const std::string& spec, const std::string& mode, const std::string& user_text,
+                          const ecu::planner::FrameSnapshot& snap, const std::vector<std::string>& replies,
+                          const std::function<ecu::planner::ActionReply(const std::string&, const std::string&, const ecu::planner::BrowserGuard*)>& exec,
+                          std::vector<std::string>& seen_lines, std::vector<bool>& seen_skips,
+                          std::vector<std::string>& seen_guards) {
+        srv.set_script(replies);
+        ecu::planner::TaskRequest req;
+        req.task_id = 42;
+        req.text = user_text;
+        req.provider_spec = spec;
+        req.mode = mode;
+        req.max_turns = 5;
+        req.max_seconds = 10;
+        ecu::planner::PlannerHost host;
+        bool next_skip = false;
+        host.set_next_feedback_skip = [&](bool skip) { next_skip = skip; };
+        host.observe = [&](std::string&) -> std::optional<ecu::planner::FrameSnapshot> { return snap; };
+        host.execute_line = [&](const std::string& line, const std::string& route, const std::string&, const ecu::planner::BrowserGuard* g) {
+            const bool sf = std::exchange(next_skip, false);
+            seen_skips.push_back(sf);
+            seen_lines.push_back(line);
+            seen_guards.push_back(!g ? "" : (g->kind == ecu::planner::BrowserGuard::Kind::fill ? "fill" : "submit"));
+            return exec(line, route, g);
+        };
+        std::atomic<bool> cancel{false};
+        auto res = ecu::planner::run_task_loop(req, host, cancel);
+        assert(!next_skip);
+        return res;
+    };
+    const auto ok_exec = [](const std::string& line, const std::string&, const ecu::planner::BrowserGuard*) {
+        return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
+    };
+
+    // 1. click_type aborts before typing if click is refused
+    {
+        std::vector<std::string> lines, guards;
+        std::vector<bool> skips;
+        auto refuse_click = [](const std::string& line, const std::string&, const ecu::planner::BrowserGuard*) {
+            if (line.starts_with("click ")) return ecu::planner::ActionReply{ecu::planner::ActionReply::State::refused, "stale_target"};
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
+        };
+        run_script("openai:gpt-test", "drive", "fill box", make_frame("Chrome", false),
+                   {"click_type 100 200 \"hello\"", "done \"ok\""}, refuse_click, lines, skips, guards);
+        assert(lines.size() == 1 && lines[0] == "click 100 200");
+        assert(skips.size() == 1 && skips[0]);
+    }
+    // 2. form_only blocks submits & newlines before ANY action
+    {
+        for (const auto* cmd : {
+                 "click_type_enter 100 200 \"hello\"",
+                 "goto_url \"https://example.com\"",
+                 "new_tab_url \"https://example.org\"",
+                 "click_type 100 200 \"a\\nb\"",
+             }) {
+            std::vector<std::string> lines, guards;
+            std::vector<bool> skips;
+            auto res = run_script("openai:gpt-test", "drive", "只填写 hello 不要回车", make_frame("Chrome", false),
+                                  {cmd}, ok_exec, lines, skips, guards);
+            assert(res.status == "stopped" && lines.empty());
+        }
+    }
+    // 3. click_type_enter, goto_url, new_tab_url, find_text, replace_text on macOS (cmd)
+    {
+        std::vector<std::string> lines, guards;
+        std::vector<bool> skips;
+        auto res = run_script("openai:gpt-test", "drive", "search hello", make_frame("Chrome", false),
+                              {"click_type_enter 100 200 \"hello\"", "done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done" && res.turns == 2);
+        assert((lines == std::vector<std::string>{"click 100 200", "type \"hello\"", "press return"}));
+        assert((skips == std::vector<bool>{true, true, false}));
+
+        lines.clear(); skips.clear(); guards.clear();
+        res = run_script("openai:gpt-test", "auto", "open example", make_frame("Chrome", false),
+                         {"goto_url \"https://example.com\"", "done \"opened\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done" && res.turns == 2);
+        assert((lines == std::vector<std::string>{"press cmd+l", "type \"https://example.com\"", "press return"}));
+        assert((skips == std::vector<bool>{true, true, false}));
+
+        lines.clear(); skips.clear(); guards.clear();
+        run_script("openai:gpt-test", "drive", "bad url", make_frame("Chrome", false),
+                   {"goto_url \"javascript:alert(1)\"", "done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(lines.empty());
+
+        lines.clear(); skips.clear(); guards.clear();
+        res = run_script("openai:gpt-test", "drive", "new tab", make_frame("Chrome", false),
+                         {"new_tab_url \"https://example.org\"", "done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done" && (lines == std::vector<std::string>{"press cmd+t", "type \"https://example.org\"", "press return"}));
+
+        lines.clear(); skips.clear(); guards.clear();
+        res = run_script("openai:gpt-test", "auto", "find", make_frame("Chrome", false),
+                         {"find_text \"Wingpin\"", "done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done" && (lines == std::vector<std::string>{"press cmd+f", "type \"Wingpin\""}));
+
+        lines.clear(); skips.clear(); guards.clear();
+        res = run_script("openai:gpt-test", "auto", "replace", make_frame("Chrome", false),
+                         {"replace_text \"ABC\"", "done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done" && (lines == std::vector<std::string>{"press cmd+a", "type \"ABC\""}));
+    }
+    // 4. guarded_route blocks unsafe macros and enforces BrowserGuard without skipping feedback
+    {
+        auto guarded = make_frame("Chrome", true, true);
+        std::vector<std::string> lines, guards;
+        std::vector<bool> skips;
+        for (const auto* cmd : {
+                 "new_tab_url \"https://example.com\"",
+                 "click_type_enter 100 200 \"https://example.com\"",
+                 "goto_url \"https://evil.example\"",
+             }) {
+            lines.clear(); skips.clear(); guards.clear();
+            auto res = run_script("openai:gpt-test", "auto", "打开 https://example.com", guarded,
+                                  {cmd, "done \"ok\""}, ok_exec, lines, skips, guards);
+            assert(res.status == "done" && lines.empty());
+        }
+        lines.clear(); skips.clear(); guards.clear();
+        auto res = run_script("openai:gpt-test", "auto", "打开 https://example.com", guarded,
+                              {"goto_url \"https://example.com\"", "done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done" && res.turns == 2);
+        assert((lines == std::vector<std::string>{"press cmd+l", "type \"https://example.com\"", "press return"}));
+        assert((skips == std::vector<bool>{false, false, false}));
+        assert((guards == std::vector<std::string>{"", "fill", "submit"}));
+    }
+    // 5. DeepSeek thinking fast path, HTTP 400 fallback, and reconsidering disable
+    {
+        std::vector<std::string> lines, guards;
+        std::vector<bool> skips;
+        auto res = run_script("deepseek:deepseek-flash", "auto", "say ok", make_frame("Chrome", false),
+                              {"done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done");
+        auto reqs = srv.seen_reqs();
+        assert(reqs.size() == 1 && reqs[0].find("\"thinking\":{\"type\":\"disabled\"}") != std::string::npos);
+
+        srv.set_reject_thinking_once(true);
+        res = run_script("deepseek:deepseek-flash", "auto", "say ok", make_frame("Chrome", false),
+                         {"done \"ok\""}, ok_exec, lines, skips, guards);
+        assert(res.status == "done");
+        reqs = srv.seen_reqs();
+        assert(reqs.size() == 2);
+        assert(reqs[0].find("\"thinking\":{\"type\":\"disabled\"}") != std::string::npos);
+        assert(reqs[1].find("\"thinking\"") == std::string::npos);
+
+        auto refuse_once = [&, n = 0](const std::string& line, const std::string&, const ecu::planner::BrowserGuard*) mutable {
+            if (n++ == 0) return ecu::planner::ActionReply{ecu::planner::ActionReply::State::refused, "stale_target"};
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
+        };
+        res = run_script("deepseek:deepseek-flash", "auto", "retry check", make_frame("Chrome", false),
+                         {"click 10 20", "done \"ok\""}, refuse_once, lines, skips, guards);
+        assert(res.status == "done");
+        reqs = srv.seen_reqs();
+        assert(reqs.size() == 2);
+        assert(reqs[0].find("\"thinking\":{\"type\":\"disabled\"}") != std::string::npos);
+        assert(reqs[1].find("\"thinking\"") == std::string::npos);
+    }
+
+    ::unsetenv("DEEPSEEK_BASE_URL");
+    ::unsetenv("DEEPSEEK_API_KEY");
+    ::unsetenv("OPENAI_BASE_URL");
+    ::unsetenv("OPENAI_API_KEY");
+}
+
 int main() {
     test_notes_and_cli();
     test_live_backpressure();
     test_live_controller_fake();
     test_planner_sse_backends();
+    test_compound_macros_and_thinking();
     std::cout << "test_ecu_planner PASS\n";
     return 0;
 }

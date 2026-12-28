@@ -18,6 +18,16 @@ public final class LocalVideoReceiver: @unchecked Sendable {
         registryLock.withLock { registry[path]?.value }
     }
 
+    static func ownsOfferAddress(_ address: URL) -> Bool {
+        guard let receiver = loopbackReceiver(for: address.path), let local = receiver.offerAddress else { return false }
+        return address == local
+    }
+
+    private var offerAddress: URL? {
+        guard let port = listener.port else { return nil }
+        return URL(string: "http://127.0.0.1:\(port.rawValue)\(path)")
+    }
+
     private static let maxHeader = 8_192
     private static let maxBody = 128_000
     private let queue = DispatchQueue(label: "ex_c_use.video.receiver", qos: .userInitiated)
@@ -55,8 +65,7 @@ public final class LocalVideoReceiver: @unchecked Sendable {
         self.peer = peer
         listener.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            if case .ready = state, let port = self.listener.port,
-               let address = URL(string: "http://127.0.0.1:\(port.rawValue)\(self.path)") {
+            if case .ready = state, let address = self.offerAddress {
                 self.onListening?(address)
             } else if case .failed = state {
                 self.onEnded?()

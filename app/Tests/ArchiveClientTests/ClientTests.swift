@@ -1158,7 +1158,7 @@ import Testing
         var readsAfterSet = 0
         var setCalls: [(String, String)] = []
         let phrase = "Hello from dictation."
-        let field = Executor.AXTextField(
+        var field = Executor.AXTextField(
             readValue: {
                 if setCalls.isEmpty { return "\n" }
                 readsAfterSet += 1
@@ -1171,6 +1171,9 @@ import Testing
             }
         )
 
+        // Model a verified contenteditable sentinel, not a real line break.
+        field.isWebEditor = { true }
+        field.excludesTerminalBreak = { $0 == 1 }
         let out = ex.axType(phrase, field: field, planned: [])
         #expect(out?.ok == true)
         #expect(out?.via == "ax-value")

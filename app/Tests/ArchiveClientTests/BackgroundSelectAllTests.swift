@@ -63,6 +63,211 @@ import Testing
         #expect(ex.postedCount == 0)
     }
 
+    @Test func aWebEditorThatIgnoresSelectedTextGetsOneWholeValueWrite() throws {
+        for route in ["cmd-a", "element", "already-selected"] {
+            let ex = executor(), input = Field()
+            input.value = "旧的🌙\n内容"
+            let text = "新的🍎\n第二段"
+            var field = input.field()
+            field.isWebEditor = { true }
+            // WebKit can advertise AXSelectedText and acknowledge its setter
+            // without changing the DOM. AXValue works on the same selection.
+            field.set = { attribute, replacement in
+                input.writes.append(attribute)
+                if attribute == kAXValueAttribute { input.value = replacement }
+                return true
+            }
+            let result: ExecOutcome
+            if route == "already-selected" {
+                input.range = NSRange(location: 0, length: input.value.utf16.count)
+                result = try #require(ex.axType(text, field: field, planned: []))
+            } else {
+                #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in input.focused }.ok)
+                if route == "element" {
+                    let selection = try #require(ex.selectedAll)
+                    let node = AXNode.application(pid: ProcessInfo.processInfo.processIdentifier)
+                    result = ex.replaceSelection(selection, text: text, pid: 42, requested: node, planned: [])
+                } else {
+                    result = ex.execute(.type(text: text), mapping: nil)
+                }
+            }
+            #expect(result.ok && result.via == "ax-value")
+            #expect(input.value == text && input.writes == [kAXValueAttribute])
+            #expect(result.observed["value"] == nil && ex.postedCount == 0)
+        }
+    }
+
+    @Test func explicitWebSelectAllCanExcludeOneProvenNoneditableParagraphEnd() {
+        for value in ["\n", "原文🌙\n", "原文🌙\n\n", "甲\n乙\n\n\n"] {
+            let ex = executor(), input = Field()
+            input.value = value
+            var field = input.field()
+            field.isWebEditor = { true }
+            field.setRange = {
+                #expect($0 == NSRange(location: 0, length: value.utf16.count))
+                input.range = NSRange(location: 0, length: $0.length - 1)
+                return true
+            }
+            var probes = 0
+            field.excludesTerminalBreak = { length in
+                probes += 1
+                return length == value.utf16.count
+            }
+            #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in true }.ok)
+            #expect(ex.execute(.type(text: "新内容🍎"), mapping: nil).ok)
+            #expect(input.value == "新内容🍎" && input.writes == [kAXValueAttribute])
+            #expect(probes == 2 && ex.postedCount == 0 && ex.selectedAll == nil)
+        }
+    }
+
+    @Test func aPartialRangeWithoutProofOfOneNoneditableEndIsNotSelectAll() {
+        for issue in ["not-web", "single-line", "real-lf", "no-lf", "crlf", "prefix", "two", "read-only"] {
+            let ex = executor(), input = Field()
+            input.value = issue == "no-lf" ? "甲乙丙" : (issue == "crlf" ? "甲乙\r\n" : "甲乙\n")
+            var field = input.field()
+            field.isWebEditor = { issue != "not-web" }
+            field.role = issue == "single-line" ? kAXTextFieldRole : kAXTextAreaRole
+            field.excludesTerminalBreak = { _ in issue != "real-lf" }
+            field.isSettable = { $0 != kAXValueAttribute || issue != "read-only" }
+            field.setRange = {
+                input.range = NSRange(location: issue == "prefix" ? 1 : 0, length: $0.length - (issue == "two" ? 2 : 1))
+                return true
+            }
+            let result = ex.selectAll(field: field, pid: 42, planned: []) { _ in true }
+            #expect(result.error == "selection_unverified" && ex.selectedAll == nil, "\(issue)")
+            #expect(input.writes.isEmpty && ex.postedCount == 0)
+        }
+    }
+
+    @Test func recheckTheParagraphEndAndTargetBeforeReplacing() {
+        for issue in ["lost-proof", "web", "not-writable", "edited", "selection", "cancel"] {
+            let ex = executor(), input = Field()
+            input.value = "甲乙\n"
+            var field = input.field(), selected = false, cancelled = false
+            ex.cancelled = { cancelled }
+            field.isWebEditor = { !selected || issue != "web" }
+            field.isSettable = { !selected || issue != "not-writable" || $0 != kAXValueAttribute }
+            field.setRange = { input.range = NSRange(location: 0, length: $0.length - 1); return true }
+            field.excludesTerminalBreak = { _ in
+                if selected {
+                    if issue == "edited" { input.value = "丙丁\n" }
+                    if issue == "selection" { input.range.length = 0 }
+                    if issue == "cancel" { cancelled = true }
+                }
+                return !selected || issue != "lost-proof"
+            }
+            #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in true }.ok)
+            selected = true
+            #expect(ex.execute(.type(text: "新月"), mapping: nil).error == "stale_target")
+            #expect(input.writes.isEmpty && ex.postedCount == 0)
+        }
+    }
+
+    @Test func anEmptyWebEditorCanBeFilledOnceWithoutFirstTryingSelectionInsertion() throws {
+        for original in ["", "\n"] {
+            let ex = executor(), input = Field()
+            input.value = original
+            input.range = NSRange(location: 0, length: 0)
+            var field = input.field()
+            field.isWebEditor = { true }
+            field.excludesTerminalBreak = { $0 == 1 && original == "\n" }
+            let result = try #require(ex.axType("消息🍏", field: field, planned: []))
+            #expect(result.ok && input.writes == [kAXValueAttribute] && input.value == "消息🍏")
+            #expect(ex.postedCount == 0 && result.observed["value"] == nil)
+        }
+    }
+
+    @Test func anIgnoredPartialInsertionDoesNotAppendAtTheEndOrPostKeys() throws {
+        for range in [NSRange(location: 1, length: 0), NSRange(location: 1, length: 1)] {
+            let ex = executor(), input = Field()
+            input.range = range
+            var field = input.field()
+            field.isWebEditor = { true }
+            field.set = { attr, _ in input.writes.append(attr); return true }
+            let result = try #require(ex.axType("月", field: field, planned: []))
+            #expect(result.error == "interrupted" && input.value == "海棠")
+            #expect(input.writes == [kAXSelectedTextAttribute] && ex.postedCount == 0)
+        }
+    }
+
+    @Test func neverSelectAfterCancellationOrReplaceAfterCaptureBindingIsRevoked() throws {
+        let ex = executor(), input = Field()
+        var binding = true
+        var field = input.field()
+        field.isWebEditor = { true }
+        ex.cancelled = { true }
+        #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in true }.error == "stale_target")
+        #expect(input.reads == 0 && input.range.length == 0)
+        ex.cancelled = nil
+        field.isSettable = { attr in
+            if attr == kAXValueAttribute { binding = false }
+            return true
+        }
+        #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in true }.ok)
+        let selection = try #require(ex.selectedAll)
+        let result = ex.replaceSelection(selection, text: "海月", pid: 42, requested: nil, planned: [],
+                                         stillBound: { binding })
+        #expect(result.error == "stale_target" && input.writes.isEmpty && ex.postedCount == 0)
+    }
+
+    @Test func webReplacementNeverOverwritesAnEditMadeDuringAttributeDiscovery() {
+        for change in ["focus", "selection", "value", "cancel", "privacy"] {
+            let ex = executor(), input = Field()
+            var field = input.field(), safe = true
+            field.safeToVerify = { safe }
+            field.isWebEditor = {
+                if change == "focus" { input.focused = false }
+                if change == "selection" { input.range = NSRange(location: 1, length: 1) }
+                if change == "value" { input.value = "海风" }
+                if change == "cancel" { ex.cancelled = { true } }
+                if change == "privacy" { safe = false }
+                return true
+            }
+            #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in input.focused }.ok)
+            let result = ex.execute(.type(text: "预期"), mapping: nil)
+            #expect(!result.ok && result.error == "stale_target" && result.via == "none")
+            #expect(input.writes.isEmpty && ex.postedCount == 0)
+        }
+    }
+
+    @Test func aWebValueMismatchIsNotReplayedAsAnInsertionOrKeyboardInput() {
+        for change in ["partial", "ignored", "extra", "doubled", "failed", "unreadable", "stopped"] {
+            let ex = executor(), input = Field()
+            var field = input.field()
+            field.isWebEditor = { true }
+            field.readValue = { change == "unreadable" && !input.writes.isEmpty ? nil : input.value }
+            field.set = { attribute, replacement in
+                input.writes.append(attribute)
+                switch change {
+                case "partial": input.value = String(replacement.prefix(1))
+                case "extra": input.value += replacement
+                case "doubled": input.value = replacement + replacement
+                case "stopped": input.value = replacement; ex.cancelled = { true }
+                default: break
+                }
+                return change != "failed"
+            }
+            #expect(ex.selectAll(field: field, pid: 42, planned: []) { _ in true }.ok)
+            let result = ex.execute(.type(text: "目标"), mapping: nil)
+            #expect(!result.ok && result.error == "replacement_unverified")
+            #expect(input.writes == [kAXValueAttribute] && ex.postedCount == 0)
+            #expect(result.observed.isEmpty && ex.selectedAll == nil)
+        }
+    }
+
+    @Test func aPartialWebSelectionAndAnInsertOnlyBridgeStillUseSelectedText() throws {
+        for whole in [false, true] {
+            let ex = executor(), input = Field()
+            var field = input.field()
+            field.isWebEditor = { true }
+            field.isSettable = { !whole || $0 != kAXValueAttribute }
+            input.range = NSRange(location: 0, length: whole ? 2 : 1)
+            let result = try #require(ex.axType("山", field: field, planned: []))
+            #expect(result.ok && input.value == (whole ? "山" : "山棠"))
+            #expect(input.writes == [kAXSelectedTextAttribute] && ex.postedCount == 0)
+        }
+    }
+
     @Test func elementReplacementChecksTheTargetAndUsesValueWithoutAppending() throws {
         let ex = executor(), input = Field()
         var field = input.field()

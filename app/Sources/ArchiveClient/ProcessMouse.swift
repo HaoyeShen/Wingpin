@@ -7,9 +7,15 @@ import ArchiveCore
 /// the two "window under pointer" hints leaves NSEvent.windowNumber at zero
 /// on some versions of macOS. No process event ever becomes a system click.
 struct ProcessMouse {
-    struct Hit: Equatable {
+    // Retained locally with the already checked image. Never sent over
+    // the wire. A new window in exactly the same place is a new target.
+    struct Hit: Equatable, Sendable {
         let number: CGWindowID
         let frame: CGRect
+
+        var bounds: (x:Double, y:Double, w:Double, h:Double) {
+            (frame.minX, frame.minY, frame.width, frame.height)
+        }
 
         func local(_ point: CGPoint) -> CGPoint {
             CGPoint(x:point.x-frame.minX,y:point.y-frame.minY)

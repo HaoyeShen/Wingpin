@@ -87,6 +87,17 @@ public final class CGEventPoster: EventPoster {
         return CGEvent(source: nil)?.location ?? .zero
     }
 
+    // Only Executor.pressVideoButton supplies a revalidated window for a
+    // single unmodified push button. This is a minimum down/up separation,
+    // independent of the post-release presentation and capture fences.
+    static func buttonDwell(release: OSEvent, target: PostTarget, verifiedWindow: Bool, game: Bool) -> Double {
+        if verifiedWindow, case .process(let pid) = target, pid > 0,
+           release.kind == .mouseUp, release.button == .left, release.clickState == 1, release.flags == 0 {
+            return 0.0005
+        }
+        return game ? 0.017 : 0.026
+    }
+
     private var downStrokes: [String: KeyStroke] = [:]
 
     public func post(_ e: OSEvent, to target: PostTarget) throws {
@@ -114,7 +125,9 @@ public final class CGEventPoster: EventPoster {
             if e.kind == .mouseUp, let began = pressTime[target] {
                 // Only a verified app-local push button uses the short
                 // interval. General clicks and game inputs keep their timing.
-                let dwell = videoButton ? 1.0 / 240 : (gameMode ? 0.017 : 0.026)
+                let dwell = Self.buttonDwell(release: e, target: target,
+                                             verifiedWindow: videoButton && dragWindow != nil && pressedWindow[target] == dragWindow,
+                                             game: gameMode)
                 let remaining = dwell - (ProcessInfo.processInfo.systemUptime - began)
                 if remaining > 0 { usleep(useconds_t(min(dwell,remaining)*1_000_000)) }
             }

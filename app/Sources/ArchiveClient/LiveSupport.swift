@@ -128,6 +128,67 @@ public enum AXSearch {
             return (kind, sub, children, CGRect(origin: point, size: size))
         }
 
+        struct Metadata {
+            let title, label, placeholder, id, help: String
+            let enabled: Bool
+        }
+
+        // Only for an already classified, in-scope node. In particular this
+        // request never reads AXValue, children, or an editor's selection.
+        func metadata(_ node: AXNode, confirming: Bool) throws -> Metadata {
+            try check()
+            let names = [kAXTitleAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", kAXIdentifierAttribute,
+                         confirming ? kAXEnabledAttribute : kAXHelpAttribute]
+            var raw: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(node.element, names as CFArray, [], &raw) == .success,
+                  let row = raw as? [AnyObject], row.count == names.count else {
+                throw TableFailure.incomplete
+            }
+            let result = try decodeMetadata(row, confirming: confirming) { index in
+                try check()
+                var single: CFTypeRef?
+                switch AXUIElementCopyAttributeValue(node.element, names[index] as CFString, &single) {
+                case .noValue, .attributeUnsupported: return nil
+                case .success:
+                    guard let single else { throw TableFailure.incomplete }
+                    return single
+                default: throw TableFailure.incomplete
+                }
+            }
+            try check()
+            return result
+        }
+
+        func decodeMetadata(_ row: [AnyObject], confirming: Bool,
+                            reread: (Int) throws -> AnyObject?) throws -> Metadata {
+            guard row.count == 5 else { throw TableFailure.incomplete }
+            func field(_ i: Int) throws -> AnyObject? {
+                let value = row[i]
+                if CFGetTypeID(value) == AXValueGetTypeID() {
+                    var err = AXError.failure
+                    guard AXValueGetValue(value as! AXValue, .axError, &err),
+                          err == .noValue || err == .attributeUnsupported else { throw TableFailure.incomplete }
+                    return nil
+                }
+                // A null slot omits the error class. Require a conclusive read.
+                if CFGetTypeID(value) == CFNullGetTypeID() { return try reread(i) }
+                return value
+            }
+            func text(_ i: Int) throws -> String {
+                guard let v = try field(i) else { return "" }
+                if let s = v as? String { return s }
+                if let n = v as? NSNumber { return n.stringValue }
+                throw TableFailure.incomplete
+            }
+            var enabled = true
+            if confirming, let value = try field(4) {
+                guard let e = value as? Bool else { throw TableFailure.incomplete }
+                enabled = e
+            }
+            return try Metadata(title: text(0), label: text(1), placeholder: text(2), id: text(3),
+                                help: confirming ? "" : text(4), enabled: enabled)
+        }
+
         func window(in app: AXNode, matching frame: CGRect) throws -> AXNode {
             try check()
             SecureFieldMask.liveAX.setTimeout(app.element)
@@ -222,9 +283,19 @@ public enum AXSearch {
                let p0 = m.toShot(f.minX, f.minY), let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5),
                                                                      min(f.maxY, m.display.y + m.display.heightPt - 0.5))
             {
-                let id = n.identifier
-                let placeholder = n.string("AXPlaceholderValue") ?? ""
-                let help = String((n.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
+                let id, placeholder, help: String
+                if let audit {
+                    let data = try audit.metadata(n, confirming: false)
+                    title = data.title
+                    label = data.label
+                    id = data.id
+                    placeholder = data.placeholder
+                    help = String(data.help.prefix(ElementContext.nameLimit))
+                } else {
+                    id = n.identifier
+                    placeholder = n.string("AXPlaceholderValue") ?? ""
+                    help = String((n.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
+                }
                 let value = String((n.value ?? "").prefix(120))
                 let named = !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty)
                 if named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role), help: help, ancestor: ancestor) {

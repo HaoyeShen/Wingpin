@@ -4,6 +4,17 @@ import Foundation
 /// `ax.elements` table, and reads again right before acting on it. Pure
 /// value, so the stale check is testable without the Accessibility API.
 public struct ElementSnapshot: Equatable, Sendable {
+    public enum Selection: String, Sendable {
+        case off = "0", on = "1", mixed = "2"
+
+        public init?(role: String, value: String?) {
+            guard role == "AXCheckBox" || role == "AXRadioButton",
+                  let value, let selection = Self(rawValue: value),
+                  selection != .mixed || role == "AXCheckBox" else { return nil }
+            self = selection
+        }
+    }
+
     public var role: String
     /// Title, description, placeholder and identifier: what the element is
     /// called. Its value (typed text, a label's text) is not part of it, so
@@ -13,6 +24,7 @@ public struct ElementSnapshot: Equatable, Sendable {
     public var frame: [Double]
     public var enabled: Bool
     public var pid: Int32
+    public var selection: Selection?
 
     public init(role: String, name: String, frame: [Double], enabled: Bool, pid: Int32) {
         self.role = role
@@ -23,8 +35,10 @@ public struct ElementSnapshot: Equatable, Sendable {
     }
 
     public var center: (x: Double, y: Double)? {
-        guard frame.count == 4 else { return nil }
-        return (frame[0] + frame[2] / 2, frame[1] + frame[3] / 2)
+        guard frame.count == 4, frame.allSatisfy(\.isFinite), frame[2] > 0, frame[3] > 0 else { return nil }
+        let x = frame[0] + frame[2] / 2, y = frame[1] + frame[3] / 2
+        guard x.isFinite, y.isFinite else { return nil }
+        return (x, y)
     }
 }
 
@@ -39,7 +53,7 @@ public enum ElementCheck {
         if now.pid != then.pid { return "element in another process" }
         if now.role != then.role { return "role changed" }
         if now.name != then.name { return "label changed" }
-        guard now.frame.count == 4, then.frame.count == 4 else { return "frame unknown" }
+        guard now.center != nil, then.center != nil else { return "frame unknown" }
         for i in 0..<4 where abs(now.frame[i] - then.frame[i]) > tolerance { return "frame changed" }
         return nil
     }

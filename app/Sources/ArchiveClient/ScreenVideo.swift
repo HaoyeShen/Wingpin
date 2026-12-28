@@ -30,9 +30,12 @@ final class ScreenVideoFeed: @unchecked Sendable {
     let marksSequence: Bool
     private let onFrame: (ScreenVideoFrame) -> Void
     private let onEnd: (End) -> Void
+    private let delayUntilDisplay: ((Double) -> Double)?
 
-    init(marksSequence: Bool, onFrame: @escaping (ScreenVideoFrame) -> Void, onEnd: @escaping (End) -> Void) {
+    init(marksSequence: Bool, onFrame: @escaping (ScreenVideoFrame) -> Void, onEnd: @escaping (End) -> Void,
+         delayUntilDisplay: ((Double) -> Double)? = nil) {
         self.marksSequence = marksSequence
+        self.delayUntilDisplay = delayUntilDisplay
         self.onFrame = onFrame
         self.onEnd = onEnd
     }
@@ -56,12 +59,25 @@ final class ScreenVideoFeed: @unchecked Sendable {
     }
 
     private func drain() {
+        var retryDelay: Double?
         while let frame = lock.withLock({ () -> ScreenVideoFrame? in
             guard accepting, let frame = pending else { scheduled = false; return nil }
+            if let delayUntilDisplay {
+                let delay = delayUntilDisplay(frame.capturedAt)
+                if delay > 0, delay <= 0.016 {
+                    // Keep just the current slot. A newer frame can replace it,
+                    // and privacy revocation still clears it before the retry.
+                    retryDelay = delay
+                    return nil
+                }
+            }
             pending = nil
             return frame
         }) {
             onFrame(frame)
+        }
+        if let retryDelay {
+            queue.asyncAfter(deadline: .now() + retryDelay) { [self] in drain() }
         }
     }
 

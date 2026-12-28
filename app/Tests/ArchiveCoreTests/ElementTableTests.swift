@@ -53,6 +53,18 @@ import Testing
         #expect(ElementCheck.changed(then, snap(pid: 7)) == "element in another process")
     }
 
+    @Test func onlyEnumeratedCheckboxAndRadioStateCanBindAPress() {
+        typealias Selection = ElementSnapshot.Selection
+        #expect(Selection(role: "AXCheckBox", value: "0") == .off)
+        #expect(Selection(role: "AXCheckBox", value: "1") == .on)
+        #expect(Selection(role: "AXCheckBox", value: "2") == .mixed)
+        #expect(Selection(role: "AXRadioButton", value: "1") == .on)
+        #expect(Selection(role: "AXRadioButton", value: "2") == nil)
+        #expect(Selection(role: "AXTextField", value: "1") == nil)
+        #expect(Selection(role: "AXCheckBox", value: nil) == nil)
+        #expect(Selection(role: "AXCheckBox", value: "unknown") == nil)
+    }
+
     func entry(_ role: String, _ x: Int, _ y: Int, actionable: Bool, enabled: Bool = true, ref: Int) -> ElementEntry<Int> {
         ElementEntry(info: AXElementInfo(role: role, title: "t\(ref)", x: x, y: y, w: 10, h: 10), actionable: actionable,
                      snapshot: snap(role, name: "t\(ref)", enabled: enabled), ref: ref)

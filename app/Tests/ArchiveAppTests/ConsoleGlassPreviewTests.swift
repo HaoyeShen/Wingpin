@@ -136,6 +136,7 @@ func renderOwnGlassFixtures() async throws {
         for scene in scenes {
             let menus = ProcessInfo.processInfo.environment["ECU_GLASS_MENUS"] == "1"
             if ProcessInfo.processInfo.environment["ECU_ONLY_DASHBOARD"] == "1", scene != "settings" { continue }
+            if ProcessInfo.processInfo.environment["ECU_ONLY_CONTROLS"] == "1", scene != "controls" { continue }
             let wantsThumbnail = ProcessInfo.processInfo.environment["ECU_GLASS_THUMBNAIL"] == "1" && scene == "settings"
             let sample = ConsoleSample()
             let details = scene == "expanded"
@@ -361,14 +362,26 @@ func renderOwnGlassFixtures() async throws {
                 func descendants(_ view: NSView) -> [NSView] {
                     [view] + view.subviews.flatMap(descendants)
                 }
-                // Exercise the advanced deck on the isolated test window only.
-                let position = NSPoint(x: 32 + 378, y: target.height - 32 - 52)
-                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                    let event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
-                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
-                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-                    win.sendEvent(event)
+                // Events go directly to the isolated test window. Never post to the desktop.
+                func click(_ x: CGFloat, _ y: CGFloat) throws {
+                    let position = NSPoint(x: 32 + x, y: target.height - 32 - y)
+                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        let event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
+                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: win.windowNumber,
+                            context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                        win.sendEvent(event)
+                    }
                 }
+                try #require(!sample.model.recordPointer && sample.model.showBuddy)
+                try click(482, 195)
+                try await Task.sleep(for: .milliseconds(240))
+                try #require(sample.model.recordPointer && sample.model.overlay.recordsPointer)
+                try #require(sample.model.showBuddy && !sample.model.letModelSeeArchive)
+                try await snapshot(name + "-record-pointer")
+                try click(533, 134)
+                try await Task.sleep(for: .milliseconds(210))
+                try #require(!sample.model.recordPointer && !sample.model.overlay.recordsPointer)
+                try click(378, 52)
                 try await Task.sleep(for: .milliseconds(380))
                 try #require(descendants(host).contains { $0 is NSStepper })
                 try await snapshot(name + "-advanced")

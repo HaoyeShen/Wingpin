@@ -93,6 +93,42 @@ import Testing
         try #require(delivered.wait(timeout: .now() + 1) == .success)
     }
 
+    @Test(arguments: [false, true])
+    func aFrameAwaitingDisplayCanBeReplacedOrRevoked(revoke: Bool) throws {
+        let pixels = try SecureFieldMaskTests.white()
+        let mapping = Mapping(shotW: 160, shotH: 120, display: DisplayMoveTests.first)
+        func frame(_ sequence: UInt64) -> ScreenVideoFrame {
+            ScreenVideoFrame(pixels: pixels, sequence: sequence, jpegSequence: nil,
+                             capturedAt: Double(sequence),
+                             content: CGRect(x: 0, y: 0, width: 160, height: 120), mapping: mapping)
+        }
+
+        let waiting = DispatchSemaphore(value: 0)
+        let show = DispatchSemaphore(value: 0)
+        let delivered = DispatchSemaphore(value: 0)
+        let feed = ScreenVideoFeed(marksSequence: true, onFrame: { frame in
+            #expect(!revoke && frame.sequence == 2)
+            #expect(frame.capturedAt == 2)
+            delivered.signal()
+        }, onEnd: { _ in }, delayUntilDisplay: { _ in
+            if show.wait(timeout: .now()) == .success { return 0 }
+            waiting.signal()
+            return 0.012
+        })
+        defer { feed.end(.user) }
+
+        feed.submit(frame(1))
+        try #require(waiting.wait(timeout: .now() + 1) == .success)
+        if revoke { feed.end(.privacy) }
+        feed.submit(frame(2))
+        show.signal()
+        if revoke {
+            #expect(delivered.wait(timeout: .now() + 0.08) == .timedOut)
+        } else {
+            try #require(delivered.wait(timeout: .now() + 1) == .success)
+        }
+    }
+
     private final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         let origin = ProcessInfo.processInfo.systemUptime
@@ -203,8 +239,11 @@ import Testing
         }
         #expect(frames.receiveMetadata(1, content: rect, capturedAt: 0.1) == false)
         #expect(frames.latest(after: 0, capturedAfter: nil) == nil)
+        let metadataArrival = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         #expect(frames.receiveMetadata(20, content: rect, capturedAt: 0.2) == true)
-        #expect(frames.latest(after: 0, capturedAfter: nil)?.decodedAtNs == 20)
+        let observation = try #require(frames.latest(after: 0, capturedAfter: nil))
+        #expect(observation.decodedAtNs == 20)
+        #expect(observation.matchedAtNs >= metadataArrival)
     }
     #endif
 }

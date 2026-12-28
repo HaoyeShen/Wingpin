@@ -173,13 +173,16 @@ final class RealtimeVideoSession: @unchecked Sendable {
         config.connectionProxyDictionary = [:]
         if let protocols { config.protocolClasses = protocols }
         let local: Bool
+        let waitForDisplay: Bool
         switch receiver {
         case .local(let url):
             guard Self.localEndpoint(url) else { return nil }
             local = true
+            waitForDisplay = allowControl && LocalVideoReceiver.ownsOfferAddress(url)
         case .gptLive(let key):
             guard !key.isEmpty, !allowControl else { return nil }
             local = false
+            waitForDisplay = false
         }
         guard let canvas = RealtimeVideoCanvas(width: videoWidth, height: videoHeight),
               let peer = ECURTCPeer(loopbackOnly: local || protocols != nil, publisher: true, audio: !local,
@@ -196,8 +199,11 @@ final class RealtimeVideoSession: @unchecked Sendable {
         self.onDiagnostic = onDiagnostic
         self.onEvent = onEvent
         http = URLSession(configuration: config, delegate: VideoSignalingDelegate(), delegateQueue: nil)
+        // ScreenCaptureKit can hand off a frame just before its display
+        // timestamp. The publisher still applies the original age checks.
+        let delayUntilDisplay: ((Double) -> Double)? = waitForDisplay ? { $0 - clock.now() } : nil
         feed = ScreenVideoFeed(marksSequence: allowControl, onFrame: { [weak self] in self?.publish($0) },
-                               onEnd: { [weak self] in self?.stop($0) })
+                               onEnd: { [weak self] in self?.stop($0) }, delayUntilDisplay: delayUntilDisplay)
         peer.onReady = { [weak self] in self?.becameReady(channel: true) }
         peer.onEnded = { [weak self] in self?.stop(.transport) }
         peer.onMessage = { [weak self] in self?.receive($0) }

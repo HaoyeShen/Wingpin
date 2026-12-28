@@ -640,6 +640,11 @@ std::optional<Value> StdioServer::handle_message(const Value& msg) {
             "对照目标，跳过已完成的步骤。首选 ex_c_use_step，坐标绑定 expected_seq，控件编号只用当前 expected_table。"
             "仅合并互不依赖的动作，可同批多点 click、多键 hold/release 或并发 press #N。切换焦点或窗口后先看新图。"
             "在 Chrome 打开网址时分步核对：press cmd+l、type 输入用户指定网址、确认地址栏和焦点后单独 press return，跳转完成再结束。"
+#ifdef __APPLE__
+            "共享应用内常用快捷键：press cmd+a 全选、press cmd+f 查找、press cmd+z 撤销、"
+            "press cmd+shift+z 重做、press tab 或 press shift+tab 切换字段。先核对焦点，不使用系统级快捷键。"
+            "仅在文本框内用 press shift+left 或 press shift+right 扩展选区。同名控件核对位置和选中状态，已达目标不再切换。"
+#endif
             "仅填写则不要提交。回执只说明投递情况，核对 fresh_frame 新图，目标明确立即用返回的 seq 继续，不重复观察、固定等待或逐步复述。"
             "stale_frame、stale_target、stale_table 时重新定位，只重试明确未发送的动作。interrupted 时立即暂停，结果不明不重发。"
             "多键同时持续按住可用 ex_c_use_keys(keys=[...],simultaneous=true,hold_ms=...)。预期跳转可用 wait_for_change=true。"

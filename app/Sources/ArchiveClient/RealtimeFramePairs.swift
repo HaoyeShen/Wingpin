@@ -87,7 +87,8 @@ struct RealtimeFramePairs {
               rect.minX >= 0, rect.minY >= 0,
               rect.maxX <= CGFloat(CVPixelBufferGetWidth(image.buffer)),
               rect.maxY <= CGFloat(CVPixelBufferGetHeight(image.buffer)) else { return false }
-        paired = Observation(frame: seq, content: rect, pixels: image.buffer, decodedAtNs: image.decodedAtNs)
+        paired = Observation(frame: seq, content: rect, pixels: image.buffer,
+                             decodedAtNs: image.decodedAtNs, matchedAtNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         pairedAt = info.capturedAt
         // A dropped video frame must never hold onto its metadata indefinitely.
         if !descriptions.isEmpty { descriptions = descriptions.filter { $0.key > seq } }

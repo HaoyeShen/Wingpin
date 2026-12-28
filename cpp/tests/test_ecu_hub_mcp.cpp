@@ -186,6 +186,7 @@ int main() {
     std::atomic<int> confirm_requests{0};
     std::atomic<bool> approve_next_confirm{true};
     std::atomic<bool> emit_same_jpeg{false};
+    std::atomic<int> racing_frame{0};
     std::atomic<bool> emit_diff_jpeg{false};
     std::atomic<bool> emit_ax_update{false};
     std::atomic<bool> fail_next_safe_refusal{false};
@@ -242,6 +243,7 @@ int main() {
                         const auto* cmds = msg->get("data")->get("cmds");
                         ecu::json::Value res = ecu::json::Value::object();
                         res["type"] = "computer.command.results";
+                        const auto race = racing_frame.exchange(0);
                         ecu::json::Value rd = ecu::json::Value::object();
                         ecu::json::Value arr = ecu::json::Value::array();
                         for (const auto& c : cmds->as_array()) {
@@ -264,6 +266,8 @@ int main() {
                             }
                             ecu::json::Value item = ecu::json::Value::object();
                             item["cmd_id"] = c.get("cmd_id")->as_string();
+                            if (race == 2) item["feedback_after"] = 0.0;
+                            if (race == 3) item["feedback_after"] = 1.0;
                             if (fail_next_safe_refusal.exchange(false)) {
                                 item["ok"] = false;
                                 ecu::json::Value obs = ecu::json::Value::object();
@@ -287,6 +291,22 @@ int main() {
                                     emit_diff_jpeg.store(true);
                             }
                             arr.as_array().push_back(std::move(item));
+                        }
+                        if (race != 0) {
+                            const uint32_t n = ++frame_seq;
+                            // The encoder finished a frame before the result message.
+                            // Its real capture time (and encoded time) is zero.
+                            assert(ecu::ws::send_all(ws, encode_client_frame(ecu::ws::Opcode::Binary,
+                                make_binary_frame(n, "PRE-ACK"))));
+                            ecu::json::Value meta = ecu::json::Value::object();
+                            meta["type"] = "media.frame.meta";
+                            auto md = ecu::json::Value::object();
+                            md["seq"] = static_cast<int64_t>(n);
+                            md["width"] = 320;
+                            md["height"] = 200;
+                            md["captured"] = 0.0;
+                            meta["data"] = std::move(md);
+                            assert(ecu::ws::send_all(ws, encode_client_frame(ecu::ws::Opcode::Text, ecu::json::dump(meta))));
                         }
                         rd["results"] = std::move(arr);
                         res["data"] = std::move(rd);
@@ -359,6 +379,11 @@ int main() {
                               "automatic_input=true", "can_drive=true", "ex_c_use_stop()", "仅填写",
                               "stale_frame", "stale_target", "stale_table", "interrupted", "结果不明不重发"})
         assert(instructions.find(marker) != std::string::npos);
+
+#ifdef __APPLE__
+    for (const auto* shortcut : {"press cmd+a", "press cmd+f", "press cmd+z", "press cmd+shift+z", "press shift+tab", "press shift+left", "press shift+right"})
+        assert(instructions.find(shortcut) != std::string::npos);
+#endif
 
     auto list_req = ecu::json::parse(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})");
     auto list_resp = mcp.handle_message(*list_req);
@@ -535,6 +560,25 @@ int main() {
         auto post_step = mcp.handle_message(*ax_step);
         assert(post_step && !post_step->get("result")->contains("isError"));
         assert(post_step->get("result")->get("content")->as_array().size() == 2);
+    }
+
+    // External MCP needs the same fallback fence as the planner. Never
+    // infer the result from an already-arrived frame when no clock is given.
+    for (int race : {1, 2, 3, 4}) {
+        racing_frame.store(race);
+        if (race == 4) emit_diff_jpeg.store(true);
+        const auto prev = frame_seq.load();
+        auto req = ecu::json::parse(R"({"jsonrpc":"2.0","id":178,"method":"tools/call","params":{"name":"ex_c_use_step","arguments":{"lines":["click 45 30"],"after_ms":120,"feedback":"image"}}})");
+        auto reply = mcp.handle_message(*req);
+        assert(reply && !reply->get("result")->contains("isError"));
+        const auto& content = reply->get("result")->get("content")->as_array();
+        auto result = ecu::json::parse(content[0].get("text")->as_string());
+        assert(result && result->get("executed")->as_bool());
+        const bool fresh = race == 2 || race == 4;
+        assert(result->get("fresh_frame")->as_bool() == fresh);
+        assert(content.size() == (fresh ? 2U : 1U));
+        if (fresh) assert(result->get("seq")->as_int() == prev + (race == 4 ? 2 : 1));
+        assert(racing_frame.load() == 0);
     }
 
     // 4d. Test exact ControlCue timeline scheduling + invalid timeline + drag_hz bounds

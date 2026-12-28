@@ -470,6 +470,8 @@ struct ArchiveHub: View {
                 }
                 .buttonStyle(SkyButton(main: true, width: 90))
                 .disabled(state.inputPaused || state.status == .connecting || state.live || state.current != nil)
+            } else if navigation.section == .controls && deck == .common && !preview {
+                RecordingToolbarButton(state: state, control: state.windowRecording)
             } else if navigation.section == .controls && deck == .advanced {
                 Button { showNotice.toggle() } label: { Label(ECUL10n.text("状态预览"),systemImage:"rectangle.inset.filled") }
                     .buttonStyle(SkyButton())
@@ -654,8 +656,13 @@ struct ArchiveHub: View {
         case .common:
             VStack(spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
-                    languageTile.frame(width: 299)
+                    languageTile.frame(width: ECUL10n.isEnglish ? 299 : 270)
                     DisplaySwitchTile(name: ECUL10n.text("显示指针"), symbol: "cursorarrow", isOn: $state.showBuddy)
+                        .frame(width: 142)
+                    DisplaySwitchTile(name: ECUL10n.choose("录屏显示指针", "Record pointer"),
+                                      symbol: "record.circle", isOn: $state.recordPointer)
+                        .disabled(preview || (!state.showBuddy && !state.recordPointer))
+                        .help(recordPointerHelp)
                 }
                 HStack(alignment: .top, spacing: 10) {
                     qualityTile
@@ -686,6 +693,18 @@ struct ArchiveHub: View {
                 shortcutTiles
             }
         }
+    }
+
+    private var recordPointerHelp: String {
+        if preview {
+            return ECUL10n.choose("安装后可在「操作体验」中开启。", "Available in Controls after installation.")
+        }
+        if !state.showBuddy {
+            return ECUL10n.choose("请先打开「显示指针」。", "Turn on Show pointer first.")
+        }
+        return ECUL10n.choose(
+            "系统录屏和本机单窗口录制可显示 Wingpin 指针、尾迹和点击效果。此开关不会开始录制或改变共享范围。",
+            "Include the Wingpin pointer, trail and clicks in screen and window recordings. This does not start recording or change the sharing scope.")
     }
 
     private var languageTile: some View {

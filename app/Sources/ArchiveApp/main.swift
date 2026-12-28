@@ -80,10 +80,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         item.button?.setAccessibilityLabel("Wingpin")
         statusItem = item
+        state.windowRecording.phaseChanged = { [weak self] in self?.refreshIndicator() }
 
         popover.behavior = .transient
         popover.delegate = self
         state.hideCommandBox = { [weak self] in self?.hideCommandBox() }
+        let replyPanel = PointerReplyController()
+        state.presentPointerMessage = { [weak state] message in
+            guard let state else { return }
+            replyPanel.present(message, in: state)
+        }
 
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = false
@@ -311,6 +317,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             : (held ? SystemShortcuts.note(talk) : nil)
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if state.windowRecording.finishBeforeQuitting({ sender.reply(toApplicationShouldTerminate: true) }) {
+            return .terminateLater
+        }
+        return .terminateNow
+    }
+
     func applicationWillTerminate(_ n: Notification) {
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
@@ -323,7 +336,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func refreshIndicator() {
         guard let item = statusItem, let b = item.button else { return }
         let activity = state.menuBarActivity
-        brand.setRunning(activity.isActive)
+        let recording = state.windowRecording.phase
+        brand.setRunning(activity.isActive, recording: recording.busy)
         let label = activity.displayLabel
         let word = label == .idle ? "" : " · \(label.consoleTitle)"
         if state.status == .connected {
@@ -339,6 +353,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             b.imagePosition = .imageOnly
             b.toolTip = ECUL10n.text("Wingpin · 未连接")
             b.setAccessibilityLabel("Wingpin\(word)")
+        }
+        if recording.busy {
+            let hint = recording == .saving ? "" : ECUL10n.choose(" · 右键停止录制", " · Right-click to stop recording")
+            let summary = (b.toolTip ?? "Wingpin") + "\n" + recording.indicator + hint
+            b.toolTip = summary
+            b.setAccessibilityLabel(summary)
         }
     }
 
@@ -361,7 +381,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     /// Right-click (or Control-click) on the menu-bar icon.
     func statusMenu() -> [WingpinMenu.Item] {
-        [
+        let phase = state.windowRecording.phase
+        return [
+            .init(phase.action, symbol: phase.busy ? "stop.circle.fill" : "record.circle",
+                  destructive: phase.busy) { [weak self] in
+                guard let self, phase.busy == self.state.windowRecording.phase.busy else { return }
+                self.state.windowRecording.toggle(in: self.state)
+            },
             .init(ECUL10n.text("预览点击特效…"), symbol: "cursorarrow.rays") { [weak self] in self?.previewCursor() },
             .init(ECUL10n.text("新手上手引导…"), symbol: "sparkles") { [weak self] in self?.openOnboardingWindow() },
             .init(ECUL10n.text("接入与设置…"), symbol: "gearshape", shortcut: "⌘,") { [weak self] in self?.openSettingsWindow() },

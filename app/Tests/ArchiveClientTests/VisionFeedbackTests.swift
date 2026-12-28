@@ -13,8 +13,9 @@ private final class VisionHTTPFixture: URLProtocol, @unchecked Sendable {
         let model: String
         let effort: String?
         let detail: String?
-        let modern: Bool
+        let hasOutputCap: Bool
         let hasTemperature: Bool
+        let systemPrompt: String
     }
     final class Trace: @unchecked Sendable {
         private let lock = NSLock()
@@ -47,11 +48,16 @@ private final class VisionHTTPFixture: URLProtocol, @unchecked Sendable {
             }
             guard let body = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let model = body["model"] as? String, let messages = body["messages"] as? [[String: Any]],
+                  messages.first?["role"] as? String == "system",
+                  let systemPrompt = messages.first?["content"] as? String,
                   let parts = messages.last?["content"] as? [[String: Any]],
                   let image = parts.first?["image_url"] as? [String: String] else { throw URLError(.badURL) }
             let attempt = Attempt(model: model, effort: body["reasoning_effort"] as? String,
-                                  detail: image["detail"], modern: body["max_completion_tokens"] != nil,
-                                  hasTemperature: body["temperature"] != nil)
+                                  detail: image["detail"],
+                                  hasOutputCap: ["max_tokens", "max_completion_tokens", "max_output_tokens",
+                                                 "maxOutputTokens", "num_predict"].contains { body[$0] != nil },
+                                  hasTemperature: body["temperature"] != nil,
+                                  systemPrompt: systemPrompt)
             let index = Self.trace.append(attempt)
             let failure: String? = index == 1 ? "unsupported parameter 'reasoning_effort'" :
                 index == 2 ? "unsupported image_url.detail" : nil
@@ -84,7 +90,8 @@ struct VisionFeedbackTests {
                 connection: conn, modelSpec: spec, task: "fixture", historyNotes: [],
                 jpegData: Data("SYNTHETIC".utf8), width: 80, height: 80, apiKeyProvider: { _ in "fixture" },
                 timeoutSeconds: 2, reconsidering: reconsider,
-                environment: ["EX_C_USE_BASE_URL": "https://vision.invalid/v1"]).get()
+                environment: ["EX_C_USE_BASE_URL": "https://vision.invalid/v1",
+                              "OLLAMA_HOST": "https://vision.invalid/v1"]).get()
             #expect(reply == "click 9 12")
         }
         try ask(first)
@@ -95,7 +102,19 @@ struct VisionFeedbackTests {
         let requests = VisionHTTPFixture.trace.attempts
         #expect(requests.map(\.effort) == ["none", nil, nil, nil, nil, "none", nil])
         #expect(requests.map(\.detail) == ["high", "high", nil, nil, "high", "high", "high"])
-        #expect(requests.allSatisfy { $0.modern && !$0.hasTemperature && $0.model == "gpt-6-luna" })
+        #expect(requests.allSatisfy { !$0.hasOutputCap && !$0.hasTemperature && $0.model == "gpt-6-luna" })
+        try ask(second, spec: "deepseek:deepseek-flash")
+        try ask(second, spec: "openrouter:fixture")
+        try ask(second, spec: "ollama:loopback-fixture")
+        let other = Array(VisionHTTPFixture.trace.attempts.dropFirst(requests.count))
+        #expect(other.map(\.model) == ["deepseek-flash", "fixture", "loopback-fixture"])
+        #expect(other.allSatisfy { !$0.hasOutputCap })
+        #expect(VisionHTTPFixture.trace.attempts.allSatisfy { attempt in
+            ["⌘A", "⌘F", "⌘Z", "⌘⇧Z", "⇧Tab", "⇧←", "⇧→", "先核对焦点", "只接收坐标操作", "共享窗口内",
+             "控件变化只确认该控件", "须单独核对目标页面或完成提示"].allSatisfy {
+                attempt.systemPrompt.contains($0)
+            }
+        })
     }
 
     @Test func fallbackDoesNotResetAnInFlightPostActionFence() {

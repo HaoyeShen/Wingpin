@@ -13,10 +13,13 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace ecu::planner {
@@ -237,22 +240,6 @@ bool starts_with_ci(std::string_view s, std::string_view prefix) {
     return true;
 }
 
-bool is_modern_openai_chat_model(const std::string& vendor, const std::string& model) {
-    std::string_view m = model;
-    if (auto slash = m.rfind('/'); slash != std::string_view::npos) {
-        m = m.substr(slash + 1);
-    }
-    if (starts_with_ci(m, "gpt-5") || starts_with_ci(m, "gpt-6") ||
-        starts_with_ci(m, "o1") || starts_with_ci(m, "o3") || starts_with_ci(m, "o4")) {
-        return true;
-    }
-    if (vendor == "openai" || vendor == "openai-responses") {
-        // OpenAI /chat/completions accepts max_completion_tokens for all gpt-4o/4.1+ models.
-        return !starts_with_ci(m, "gpt-3.5");
-    }
-    return false;
-}
-
 bool is_strict_temperature_model(const std::string& model) {
     std::string_view m = model;
     if (auto slash = m.rfind('/'); slash != std::string_view::npos) {
@@ -338,22 +325,39 @@ std::string build_system_prompt(int width, int height, const std::string& mode,
        << "，Y 下 0.." << std::max(0, height - 1) << "，禁用 0–1000 归一化。\n";
     if (mode == "guide") {
         ss << "引导模式只用 point X Y \"提示\" 或当前表中的 point #N \"提示\" 指出位置，say \"说明\" 讲解。"
-           << "不执行输入，不切换模式。指引完成用 done \"总结\"，无法指引用 note \"具体原因\"。\n";
+           << "不执行输入，不切换模式。"
+#ifdef __APPLE__
+           << "用户询问 macOS 快捷键时仅讲解。核对焦点后可用 ⌘A 全选、⌘F 查找、⌘Z 撤销、⌘⇧Z 重做、Tab 和 ⇧Tab 切换字段。"
+#endif
+           << "指引完成用 done \"总结\"，无法指引用 note \"具体原因\"。\n";
     } else {
         if (native)
-            ss << "优先用本轮表中名称、角色匹配且可用的唯一控件。press #N 点击，focus #N 聚焦，type #N \"文本\" 填写。勿猜或沿用旧编号。\n";
+            ss << "优先用本轮表中名称、角色匹配且可用的唯一控件。press #N 点击，focus #N 聚焦，type #N \"文本\" 填写。勿猜或沿用旧编号。同名控件先核对角色、位置和选中状态。已是目标状态的选项直接跳过。状态未知或部分选中时勿猜，切换后核对新表。\n";
         else
             ss << "本轮没有可用控件表，不用 #N。\n";
+#ifdef __APPLE__
+        if (native && app_only && !fill_only && (mode == "background" || mode == "auto") &&
+            !frame->browser_address_guard && !frame->checkboxes.empty()) {
+            ss << "后台设置单个复选框用 set_checked #N on 或 set_checked #N off。仅用于状态明确、可用的 CheckBox。"
+               << "同名时先确认位置和上下文，只发一条，再看新表，不能用盲点代替。\n";
+        }
+#endif
         ss << "直接点可见目标中心，不先移动。click X Y [right|middle] [xN] | double X Y | move X Y | drag X1 Y1 X2 Y2\n"
            << "scroll X Y DX DY（DY>0 上，DY<0 下，DX>0 左，DX<0 右）| press 组合键 | hold 键 | release 键";
         if (!app_only) ss << " | open \"应用名\"";
         ss << "\n核对焦点后 type \"整段文本\"，勿重复追加。用 cmd 快捷键，press tab 切字段，press escape 取消。\n";
+#ifdef __APPLE__
+        ss << "共享应用内常用快捷键：press cmd+a 全选，press cmd+f 查找，press cmd+z 撤销，"
+           << "press cmd+shift+z 重做，press shift+tab 回上一字段。确认焦点和任务需要后再用。"
+           << "仅在文本框内用 press shift+left 或 press shift+right 扩展选区，切换焦点后先核实字段。"
+           << "只填写时保持使用 type，不用剪贴板，也不提交。\n";
+#endif
         if (fill_only) {
             ss << "只填写，禁用回车、换行、提交或发送。核对填入结果。\n";
         } else {
             ss << "仅填写不提交。搜索或提交须核对焦点和内容，单独 press return 或点确认按钮，二选一，不用换行代替。\n";
             if (!app_only || is_chromium_target(frame->target_app))
-                ss << "Chrome 分轮 press cmd+l 选地址栏，type \"完整网址\"，核对后 press return，跳转完成再结束，勿选联想项。\n";
+                ss << "Chrome 访问已知完整网址直接单行 goto_url \"https://完整网址\"，新标签页打开网址直接单行 new_tab_url \"https://完整网址\"（本机自动聚焦地址栏、输入并回车；前步被拒立即停；勿拆成 press cmd+l / cmd+t、type、press return 三轮，跳转完成再结束，勿选联想项）。\n";
         }
         if (mode == "auto") {
             ss << "默认后台，如 background click X Y。确需前台时逐行加前缀，如 drive press 组合键。原模式松开按键再切换，用完回后台。";
@@ -362,12 +366,26 @@ std::string build_system_prompt(int width, int height, const std::string& mode,
         } else if (mode != "dry-run") {
             ss << "模式固定，不加模式前缀。\n";
         }
-        ss << "仅合并同模式独立操作。焦点、窗口、选项变化或提交后结束本轮，自动回图。不追加 observe 或等待。wait MS 仅限指定时序。\n";
+        ss << "常用安全组合（逐行核对，前步被拒立即停）："
+           << "click_type X Y \"文本\"（点可见框并填写）；"
+           << "replace_text \"新文本\"（全选替换已聚焦框）；"
+           << "find_text \"关键词\"（页内查找）；";
+        if (!fill_only) {
+            ss << "click_type_enter X Y \"文本\"（仅用户明确要求搜索/发送时）；";
+            if (!app_only || is_chromium_target(frame->target_app)) {
+                ss << "goto_url \"https://...\"（地址栏跳转）；"
+                   << "new_tab_url \"https://...\"（新标签页打开）；";
+            }
+        }
+        ss << "\n仅合并同模式独立操作。焦点、窗口、选项变化或提交后结束本轮，自动回图。不追加 observe 或等待。wait MS 仅限指定时序。\n";
         if (mode == "dry-run") {
             ss << "仅模拟，只核对计划和回执，结束用 done \"模拟结果\"，不可声称已改变桌面。\n";
         } else {
-            ss << "回执 ok 仅指已投递。画面未变不等于失败。明确未发送才重新定位换方法。加载或结果不明只回 observe，不重复提交、发送、删除或切换。\n"
-               << "最新图证实全部目标才单独 done \"结果\"。\n";
+            ss << "回执 ok 仅指已投递。画面未变不等于失败。明确未发送才重新定位换方法。加载或结果不明只回 observe，不重复提交、发送、删除或切换。\n";
+#ifdef __APPLE__
+            ss << "控件变化只确认该控件。任务涉及页面跳转、保存或提交时，须单独核对目标页面或完成提示。\n";
+#endif
+            ss << "最新图证实全部目标才单独 done \"结果\"。\n";
         }
         ss << "确需用户介入才单独 note \"障碍和需要的帮助\"，note 会暂停。say \"播报\" 按需使用。用用户的语言。\n";
     }
@@ -381,14 +399,86 @@ std::string build_system_prompt(int width, int height, const std::string& mode,
 
 namespace {
 // Keep transport and 400 compatibility negotiation within this task only.
+// Idle, healthy NSURLSession keep-alive connections may be reused across
+// sequential tasks to avoid repeating TCP+TLS handshakes on Turn 0.
+struct SSESessionPool {
+    struct Entry {
+        std::unique_ptr<ecu::http::SSESession> session;
+        std::chrono::steady_clock::time_point last_used;
+    };
+    std::mutex mu;
+    std::unordered_map<std::string, std::vector<Entry>> idle;
+
+    static SSESessionPool& instance() {
+        static auto* pool = new SSESessionPool();
+        return *pool;
+    }
+
+    std::pair<std::unique_ptr<ecu::http::SSESession>, bool> acquire(const std::string& key) {
+        if (!key.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lock(mu);
+            auto it = idle.find(key);
+            if (it != idle.end()) {
+                while (!it->second.empty()) {
+                    auto entry = std::move(it->second.back());
+                    it->second.pop_back();
+                    if (now - entry.last_used <= std::chrono::seconds(60)) {
+                        return {std::move(entry.session), true};
+                    }
+                }
+            }
+        }
+        return {std::make_unique<ecu::http::SSESession>(), false};
+    }
+
+    void release(const std::string& key, std::unique_ptr<ecu::http::SSESession> sess) {
+        if (key.empty() || !sess) return;
+        std::lock_guard<std::mutex> lock(mu);
+        auto& bucket = idle[key];
+        if (bucket.size() < 2) {
+            bucket.push_back({std::move(sess), std::chrono::steady_clock::now()});
+        }
+    }
+};
+
 struct TaskStream {
-    ecu::http::SSESession http;
-    std::optional<bool> completion_tokens;
+    std::unique_ptr<ecu::http::SSESession> http;
+    std::string pool_key;
+    bool borrowed = false;
+    bool healthy = true;
+    // A recoverable provider interruption can restart observation once.
+    // No line from the interrupted response has reached the executor.
+    bool retry_observation = false;
     bool omit_temperature = false;
     bool omit_image_detail = false;
     bool omit_reasoning_effort = false;
+    bool omit_thinking = false;
     bool reconsidering = false;
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+
+    ~TaskStream() {
+        if (http && healthy && !expired()) SSESessionPool::instance().release(pool_key, std::move(http));
+    }
+
+    ecu::http::SSESession& session_for(const ProviderSpec& provider) {
+        const std::string key = provider.vendor + "|" + provider.base_url;
+        if (!http || pool_key != key) {
+            if (http && healthy && !expired()) SSESessionPool::instance().release(pool_key, std::move(http));
+            pool_key = key;
+            auto [sess, reused] = SSESessionPool::instance().acquire(key);
+            http = std::move(sess);
+            borrowed = reused;
+            healthy = true;
+        }
+        return *http;
+    }
+
+    void reset_session() {
+        http = std::make_unique<ecu::http::SSESession>();
+        borrowed = false;
+        healthy = true;
+    }
 
     bool expired() const { return std::chrono::steady_clock::now() >= deadline; }
     double request_timeout() const {
@@ -396,6 +486,126 @@ struct TaskStream {
         return std::clamp(duration<double>(deadline - steady_clock::now()).count(), 0.001, 90.0);
     }
 };
+
+bool valid_macro_url(std::string_view url) {
+    if ((!url.starts_with("https://") && !url.starts_with("http://")) || url.size() > 1024) return false;
+    for (unsigned char c : url) {
+        if (c <= 32 || c == 127 || c == '@' || c == '\\' || c == '<' || c == '>' || c == '"' || c == '\'') return false;
+    }
+    const auto host_start = url.find("//") + 2;
+    if (host_start >= url.size() || !std::isalnum(static_cast<unsigned char>(url[host_start]))) return false;
+    return true;
+}
+
+bool parse_json_string_arg(std::string_view raw, std::string& out) {
+    const std::string s = trim_line(raw);
+    if (s.size() < 2 || s.front() != '"' || s.back() != '"') return false;
+    auto parsed = ecu::json::parse(s);
+    if (!parsed || !parsed->is_string()) return false;
+    out = parsed->as_string();
+    return true;
+}
+
+bool parse_int_token(std::string_view tok, int& out) {
+    if (tok.empty()) return false;
+    int val = 0;
+    auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), val);
+    if (ec != std::errc{} || ptr != tok.data() + tok.size()) return false;
+    out = val;
+    return true;
+}
+
+struct MacroExpansion {
+    bool is_macro = false;
+    bool allow_browser_chain = false;
+    bool allow_submit_chain = false;
+    bool submits = false;
+    std::string verb;
+    std::string text;
+    std::string err;
+    std::vector<std::string> steps;
+};
+
+MacroExpansion expand_macro_line(std::string_view line, int max_w, int max_h, bool windows) {
+    MacroExpansion out;
+    const auto split = line.find_first_of(" \t");
+    if (split == std::string_view::npos) return out;
+    const auto verb = line.substr(0, split);
+    const auto rest = trim_line(line.substr(split + 1));
+    const char* mod = windows ? "ctrl" : "cmd";
+
+    if (verb == "click_type" || verb == "click_type_enter") {
+        out.is_macro = true;
+        out.verb = std::string(verb);
+        out.submits = (verb == "click_type_enter");
+        out.allow_submit_chain = out.submits;
+        const auto s1 = rest.find_first_of(" \t");
+        if (s1 == std::string_view::npos) { out.err = "组合指令缺少坐标或文本"; return out; }
+        const auto after_x = trim_line(rest.substr(s1 + 1));
+        const auto s2 = after_x.find_first_of(" \t");
+        if (s2 == std::string_view::npos) { out.err = "组合指令缺少 Y 坐标或文本"; return out; }
+        int x = 0, y = 0;
+        if (!parse_int_token(rest.substr(0, s1), x) || !parse_int_token(after_x.substr(0, s2), y) ||
+            x < 0 || y < 0 || (max_w > 0 && x >= max_w) || (max_h > 0 && y >= max_h)) {
+            out.err = "组合指令坐标越界";
+            return out;
+        }
+        std::string text;
+        if (!parse_json_string_arg(after_x.substr(s2 + 1), text) || text.empty() || text.size() > 1024) {
+            out.err = "组合指令文本格式无效";
+            return out;
+        }
+        out.text = text;
+        out.steps = {
+            "click " + std::to_string(x) + " " + std::to_string(y),
+            "type " + ecu::json::dump(Value(text)),
+        };
+        if (out.submits) out.steps.push_back("press return");
+        return out;
+    }
+    if (verb == "replace_text") {
+        out.is_macro = true;
+        out.verb = "replace_text";
+        std::string text;
+        if (!parse_json_string_arg(rest, text) || text.empty() || text.size() > 1024) {
+            out.err = "replace_text 文本格式无效";
+            return out;
+        }
+        out.text = text;
+        out.steps = {std::string("press ") + mod + "+a", "type " + ecu::json::dump(Value(text))};
+        return out;
+    }
+    if (verb == "find_text") {
+        out.is_macro = true;
+        out.verb = "find_text";
+        std::string text;
+        if (!parse_json_string_arg(rest, text) || text.empty() || text.size() > 256 ||
+            text.find_first_of("\r\n") != std::string::npos) {
+            out.err = "find_text 关键词格式无效";
+            return out;
+        }
+        out.text = text;
+        out.steps = {std::string("press ") + mod + "+f", "type " + ecu::json::dump(Value(text))};
+        return out;
+    }
+    if (verb == "goto_url" || verb == "new_tab_url") {
+        out.is_macro = true;
+        out.verb = std::string(verb);
+        out.submits = true;
+        std::string url;
+        if (!parse_json_string_arg(rest, url) || !valid_macro_url(url)) {
+            out.err = "网址格式无效，仅允许 http/https 完整网址";
+            return out;
+        }
+        out.text = url;
+        out.allow_browser_chain = true;
+        const std::string key = (verb == "new_tab_url") ? (std::string("press ") + mod + "+t")
+                                                        : (std::string("press ") + mod + "+l");
+        out.steps = {key, "type " + ecu::json::dump(Value(url)), "press return"};
+        return out;
+    }
+    return out;
+}
 
 // A fast turn is an optimization, never a license to invent a submission.
 // Accept just one literal, unambiguous web URL and a short, positive navigation
@@ -466,6 +676,7 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
                               const std::function<bool(const std::string& line)>& on_line,
                               const std::atomic<bool>& cancelled,
                               std::string* full_text_out) {
+    stream.retry_observation = false;
     if (stream.expired()) return "任务已达到超时上限";
     // 1. Offline Demo scripted provider
     if (provider.vendor == "fake") {
@@ -525,6 +736,8 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
     if (provider.vendor == "anthropic") {
         Value payload = Value::object();
         payload["model"] = provider.model.empty() ? "claude-3-7-sonnet-latest" : provider.model;
+        // Required by the Anthropic Messages API. Optional output limits
+        // are never added to the other providers or their compatibility retries.
         payload["max_tokens"] = 800;
         payload["stream"] = true;
         payload["system"] = system_prompt;
@@ -566,39 +779,56 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
             {"anthropic-version", "2023-06-01"},
         };
         std::string err;
-        long st = stream.http.post(
-            provider.base_url + "/messages", headers, ecu::json::dump(payload), stream.request_timeout(),
-            [&](const std::string& raw) -> bool {
-                if (raw.rfind("data:", 0) != 0) return true;
-                std::string json_str = trim_line(std::string_view(raw).substr(5));
-                if (json_str.empty()) return true;
-                if (json_str == "[DONE]") return complete();
-                auto ev = ecu::json::parse(json_str);
-                if (!ev || !ev->is_object()) {
-                    err = "流式响应格式异常";
-                    return false;
-                }
-                if (ev->get("type") && ev->get("type")->as_string_or("") == "message_stop") return complete();
-                if (ev->get("type") && ev->get("type")->as_string_or("") == "error") {
-                    err = "流式响应出错";
-                    return false;
-                }
-                if (const auto* delta = ev->get("delta"); delta && delta->is_object()) {
-                    const auto* reason = delta->get("stop_reason");
-                    if (reason && !reason->is_null()) {
-                        const auto stop = reason->as_string_or("");
-                        if (stop != "end_turn" && stop != "stop_sequence") {
-                            err = "响应被截断或拒绝";
-                            return false;
+        long st = 0;
+        bool received_content = false;
+        bool retried_stale_conn = false;
+        for (int retry = 0; retry < 2; ++retry) {
+            err.clear();
+            stream_complete = false;
+            line_buf.clear();
+            if (full_text_out) full_text_out->clear();
+            st = stream.session_for(provider).post(
+                provider.base_url + "/messages", headers, ecu::json::dump(payload), stream.request_timeout(),
+                [&](const std::string& raw) -> bool {
+                    if (raw.rfind("data:", 0) != 0) return true;
+                    std::string json_str = trim_line(std::string_view(raw).substr(5));
+                    if (json_str.empty()) return true;
+                    if (json_str == "[DONE]") return complete();
+                    auto ev = ecu::json::parse(json_str);
+                    if (!ev || !ev->is_object()) {
+                        err = "流式响应格式异常";
+                        return false;
+                    }
+                    if (ev->get("type") && ev->get("type")->as_string_or("") == "message_stop") return complete();
+                    if (ev->get("type") && ev->get("type")->as_string_or("") == "error") {
+                        err = "流式响应出错";
+                        return false;
+                    }
+                    if (const auto* delta = ev->get("delta"); delta && delta->is_object()) {
+                        const auto* reason = delta->get("stop_reason");
+                        if (reason && !reason->is_null()) {
+                            const auto stop = reason->as_string_or("");
+                            if (stop != "end_turn" && stop != "stop_sequence") {
+                                err = "响应被截断或拒绝";
+                                return false;
+                            }
+                        }
+                        if (const auto* tv = delta->get("text"); tv && tv->is_string()) {
+                            received_content = received_content || !tv->as_string().empty();
+                            return emit_lines_from_chunk(line_buf, tv->as_string(), on_line, full_text_out);
                         }
                     }
-                    if (const auto* tv = delta->get("text"); tv && tv->is_string()) {
-                        return emit_lines_from_chunk(line_buf, tv->as_string(), on_line, full_text_out);
-                    }
-                }
-                return true;
-            },
-            &cancelled, &err);
+                    return true;
+                },
+                &cancelled, &err);
+            if (st == 0 && stream.borrowed && !retried_stale_conn && !received_content && !cancelled.load() && !stream.expired()) {
+                retried_stale_conn = true;
+                stream.reset_session();
+                continue;
+            }
+            stream.healthy = (st >= 200 && st < 300 && err.empty() && stream_complete);
+            break;
+        }
         if (!err.empty() && (st < 200 || st >= 300)) return extract_http_error(st, err);
         if (st < 200 || st >= 300) return "Anthropic 请求失败 (HTTP " + std::to_string(st) + ")";
         if (!err.empty()) return "Anthropic 流式响应未完成";
@@ -652,60 +882,74 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
         };
         std::string err;
         const std::string url = provider.base_url + "/models/" + model + ":streamGenerateContent?alt=sse";
-        long st = stream.http.post(
-            url, headers, ecu::json::dump(payload), stream.request_timeout(),
-            [&](const std::string& raw) -> bool {
-                if (raw.rfind("data:", 0) != 0) return true;
-                std::string json_str = trim_line(std::string_view(raw).substr(5));
-                if (json_str.empty()) return true;
-                if (json_str == "[DONE]") return complete();
-                auto ev = ecu::json::parse(json_str);
-                if (!ev || !ev->is_object()) {
-                    err = "流式响应格式异常";
-                    return false;
-                }
-                if (const auto* problem = ev->get("error"); problem && !problem->is_null()) {
-                    err = "流式响应出错";
-                    return false;
-                }
-                if (const auto* cands = ev->get("candidates"); cands && cands->is_array() && !cands->as_array().empty()) {
-                    const auto& candidate = cands->as_array().front();
-                    const auto finish = candidate.get("finishReason") ? candidate.get("finishReason")->as_string_or("") : "";
-                    if (!finish.empty() && finish != "STOP") {
-                        err = "响应被截断或拒绝";
+        long st = 0;
+        bool received_content = false;
+        bool retried_stale_conn = false;
+        for (int retry = 0; retry < 2; ++retry) {
+            err.clear();
+            stream_complete = false;
+            line_buf.clear();
+            if (full_text_out) full_text_out->clear();
+            st = stream.session_for(provider).post(
+                url, headers, ecu::json::dump(payload), stream.request_timeout(),
+                [&](const std::string& raw) -> bool {
+                    if (raw.rfind("data:", 0) != 0) return true;
+                    std::string json_str = trim_line(std::string_view(raw).substr(5));
+                    if (json_str.empty()) return true;
+                    if (json_str == "[DONE]") return complete();
+                    auto ev = ecu::json::parse(json_str);
+                    if (!ev || !ev->is_object()) {
+                        err = "流式响应格式异常";
                         return false;
                     }
-                    const auto* cont = candidate.get("content");
-                    const auto* parts = cont ? cont->get("parts") : nullptr;
-                    if (parts && parts->is_array()) {
-                        for (const auto& part : parts->as_array()) {
-                            if (const auto* tv = part.get("text"); tv && tv->is_string()) {
-                                if (!emit_lines_from_chunk(line_buf, tv->as_string(), on_line, full_text_out)) {
-                                    return false;
+                    if (const auto* problem = ev->get("error"); problem && !problem->is_null()) {
+                        err = "流式响应出错";
+                        return false;
+                    }
+                    if (const auto* cands = ev->get("candidates"); cands && cands->is_array() && !cands->as_array().empty()) {
+                        const auto& candidate = cands->as_array().front();
+                        const auto finish = candidate.get("finishReason") ? candidate.get("finishReason")->as_string_or("") : "";
+                        if (!finish.empty() && finish != "STOP") {
+                            err = "响应被截断或拒绝";
+                            return false;
+                        }
+                        if (finish == "STOP") stream_complete = true;
+                        const auto* cont = candidate.get("content");
+                        const auto* parts = cont ? cont->get("parts") : nullptr;
+                        if (parts && parts->is_array()) {
+                            for (const auto& part : parts->as_array()) {
+                                if (const auto* tv = part.get("text"); tv && tv->is_string()) {
+                                    received_content = received_content || !tv->as_string().empty();
+                                    if (!emit_lines_from_chunk(line_buf, tv->as_string(), on_line, full_text_out)) {
+                                        return false;
+                                    }
                                 }
                             }
                         }
+                        if (finish == "STOP") return complete();
                     }
-                    if (finish == "STOP") return complete();
-                }
-                return true;
-            },
-            &cancelled, &err);
+                    return true;
+                },
+                &cancelled, &err);
+            if (st == 0 && stream.borrowed && !retried_stale_conn && !received_content && !cancelled.load() && !stream.expired()) {
+                retried_stale_conn = true;
+                stream.reset_session();
+                continue;
+            }
+            stream.healthy = (st >= 200 && st < 300 && err.empty() && stream_complete);
+            break;
+        }
         if (st < 200 || st >= 300) return extract_http_error(st, err);
         if (!err.empty()) return "Gemini 流式响应未完成";
         return deliver_tail();
     }
 
     // 5. OpenAI-compatible Chat Completions SSE (OpenAI, OpenRouter, DeepSeek, Ollama)
-    const std::string model_name = provider.model.empty() ? "gpt-4o" : provider.model;
+    const bool deepseek = provider.vendor == "deepseek";
+    const std::string model_name = provider.model.empty() ? (deepseek ? "deepseek-flash" : "gpt-4o") : provider.model;
     Value payload = Value::object();
     payload["model"] = model_name;
     payload["stream"] = true;
-    if (stream.completion_tokens.value_or(is_modern_openai_chat_model(provider.vendor, model_name))) {
-        payload["max_completion_tokens"] = 2048;
-    } else {
-        payload["max_tokens"] = 800;
-    }
     if (!stream.omit_temperature && !is_strict_temperature_model(model_name)) {
         payload["temperature"] = 0.0;
     }
@@ -714,6 +958,12 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
     if (provider.vendor == "openai" && model_name == "gpt-6-luna" &&
         !stream.omit_reasoning_effort && !stream.reconsidering) {
         payload["reasoning_effort"] = "none";
+    }
+    if (deepseek && (model_name == "deepseek-flash" || starts_with_ci(model_name, "deepseek-v4")) &&
+        !stream.omit_thinking && !stream.reconsidering) {
+        Value th = Value::object();
+        th["type"] = "disabled";
+        payload["thinking"] = std::move(th);
     }
     if (provider.vendor == "ollama") {
         payload["reasoning_effort"] = "none";
@@ -767,19 +1017,29 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
     std::string err;
     long st = 0;
     bool received_content = false;
+    // A newline is not evidence that DeepSeek accepted the response. A later
+    // finish_reason may invalidate even a complete-looking click or submission.
+    std::string pending;
+    bool retried_stale_conn = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         if (stream.expired() || cancelled.load()) return "规划请求已结束";
         err.clear();
         stream_complete = false;
         line_buf.clear();
+        pending.clear();
         if (full_text_out) full_text_out->clear();
-        st = stream.http.post(
+        st = stream.session_for(provider).post(
             provider.base_url + "/chat/completions", headers, ecu::json::dump(payload), stream.request_timeout(),
             [&](const std::string& raw) -> bool {
                 if (raw.rfind("data:", 0) != 0) return true;
                 std::string json_str = trim_line(std::string_view(raw).substr(5));
                 if (json_str.empty()) return true;
-                if (json_str == "[DONE]") return complete();
+                if (json_str == "[DONE]") {
+                    // DeepSeek's text decision must actually finish with stop.
+                    // A relay can close the SSE transport after a partial delta.
+                    if (deepseek) { err = "缺少正常结束状态，本轮未执行。"; return false; }
+                    return complete();
+                }
                 auto ev = ecu::json::parse(json_str);
                 if (!ev || !ev->is_object()) {
                     err = "流式响应格式异常";
@@ -789,19 +1049,69 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
                     err = "服务端拒绝或中断了当前响应";
                     return false;
                 }
+                if (deepseek && (!ev->get("choices") || !ev->get("choices")->is_array())) {
+                    err = "流式回复格式异常，本轮未执行。";
+                    return false;
+                }
                 if (const auto* choices = ev->get("choices"); choices && choices->is_array()) {
+                    if (deepseek && choices->as_array().size() > 1) {
+                        err = "同时收到了多份指令，已放弃本轮操作。";
+                        return false;
+                    }
                     for (const auto& ch : choices->as_array()) {
-                        const auto finish = ch.get("finish_reason") ? ch.get("finish_reason")->as_string_or("") : "";
-                        if (!finish.empty() && finish != "stop") {
-                            err = "响应被截断或拒绝";
+                        if (deepseek && (!ch.is_object() || (ch.get("index") &&
+                            (!ch.get("index")->is_int() || ch.get("index")->as_int() != 0)))) {
+                            err = "响应序号异常，已放弃本轮操作。";
                             return false;
                         }
-                        if (const auto* delta = ch.get("delta"); delta && delta->is_object()) {
+                        const auto* reason = ch.get("finish_reason");
+                        const auto* delta = ch.get("delta");
+                        if (deepseek) {
+                            if ((reason && !reason->is_null() && (!reason->is_string() || reason->as_string().empty())) ||
+                                (delta && !delta->is_object()) || (!delta && (!reason || reason->is_null()))) {
+                                err = "流式回复格式异常，本轮未执行。";
+                                return false;
+                            }
+                            if (delta) {
+                                for (const auto* key : {"refusal", "tool_calls", "function_call"}) {
+                                    if (const auto* v = delta->get(key); v && !v->is_null()) {
+                                        err = std::string_view(key) == "refusal"
+                                            ? "模型拒绝了本轮请求，未执行其中的操作。"
+                                            : "模型返回了无法执行的工具调用，本轮未执行。";
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        const auto finish = reason ? reason->as_string_or("") : "";
+                        if (!finish.empty() && finish != "stop") {
+                            if (!deepseek) err = "响应被截断或拒绝";
+                            else if (finish == "length") {
+                                stream.retry_observation = true;
+                                err = "服务端达到上下文或生成长度限制，本轮未执行。请缩短任务或分步处理。";
+                            } else if (finish == "insufficient_system_resource") {
+                                stream.retry_observation = true;
+                                err = "服务暂时繁忙，本轮未执行。请稍后再试。";
+                            } else if (finish == "content_filter") {
+                                err = "模型服务过滤了本轮回复，未执行其中的操作。";
+                            } else if (finish == "aborted") {
+                                err = "模型服务中止了生成，未执行本轮操作。";
+                            } else if (finish == "tool_calls" || finish == "function_call") {
+                                err = "模型返回了无法执行的工具调用，本轮未执行。";
+                            } else err = "收到未知结束状态，本轮未执行。";
+                            return false;
+                        }
+                        if (finish == "stop") stream_complete = true;
+                        if (delta && delta->is_object()) {
                             if (const auto* c = delta->get("content"); c && c->is_string()) {
                                 received_content = received_content || !c->as_string().empty();
-                                if (!emit_lines_from_chunk(line_buf, c->as_string(), on_line, full_text_out)) {
+                                if (deepseek) pending.append(c->as_string());
+                                else if (!emit_lines_from_chunk(line_buf, c->as_string(), on_line, full_text_out)) {
                                     return false;
                                 }
+                            } else if (deepseek && c && !c->is_null()) {
+                                err = "流式回复格式异常，本轮未执行。";
+                                return false;
                             }
                         }
                         if (finish == "stop") return complete();
@@ -810,6 +1120,12 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
                 return true;
             },
             &cancelled, &err);
+        if (st == 0 && stream.borrowed && !retried_stale_conn && !received_content && !cancelled.load() && !stream.expired()) {
+            retried_stale_conn = true;
+            stream.reset_session();
+            continue;
+        }
+        stream.healthy = (st >= 200 && st < 300 && err.empty() && stream_complete);
         if (st == 400 && attempt < 3 && !received_content && !cancelled.load()) {
             bool adjusted = false;
             if (provider.vendor == "openai" && err.find("reasoning_effort") != std::string::npos &&
@@ -818,15 +1134,9 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
                 stream.omit_reasoning_effort = true;
                 adjusted = true;
             }
-            if (err.find("max_completion_tokens") != std::string::npos && payload.contains("max_tokens")) {
-                payload.as_object().erase("max_tokens");
-                payload["max_completion_tokens"] = 2048;
-                stream.completion_tokens = true;
-                adjusted = true;
-            } else if (err.find("max_completion_tokens") != std::string::npos && payload.contains("max_completion_tokens")) {
-                payload.as_object().erase("max_completion_tokens");
-                payload["max_tokens"] = 800;
-                stream.completion_tokens = false;
+            if (deepseek && err.find("thinking") != std::string::npos && payload.contains("thinking")) {
+                payload.as_object().erase("thinking");
+                stream.omit_thinking = true;
                 adjusted = true;
             }
             if (err.find("temperature") != std::string::npos && payload.contains("temperature")) {
@@ -851,6 +1161,21 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
             if (adjusted) continue;
         }
         break;
+    }
+    if (deepseek) {
+        if (stream.expired() || cancelled.load()) return "规划请求已结束";
+        if (st < 200 || st >= 300) stream.retry_observation = false;
+        // Do not copy a provider error body, hidden reasoning or partial
+        // commands into task history, notifications, or a retry prompt.
+        if (st == 0) return "DeepSeek 连接中断，本轮未执行。请检查网络。";
+        if (st == 429) return "DeepSeek 请求过于频繁，请稍后再试。";
+        if (st == 401 || st == 403) return "DeepSeek 未授权，请检查模型接入设置。";
+        if (st < 200 || st >= 300) return "DeepSeek 请求失败（HTTP " + std::to_string(st) + "），本轮未执行。";
+        if (!err.empty()) return "DeepSeek 流式返回错误：" + err;
+        if (!stream_complete) return "DeepSeek 响应未正常结束，本轮未执行。请检查连接。";
+        if (trim_line(pending).empty()) return "DeepSeek 未返回可用的操作内容，本轮未执行。";
+        if (!emit_lines_from_chunk(line_buf, pending, on_line, full_text_out)) return {};
+        return deliver_tail();
     }
     if (st < 200 || st >= 300) return extract_http_error(st, err);
     if (!err.empty()) return provider.vendor + " 流式返回错误：" + err;
@@ -884,6 +1209,15 @@ TaskResult run_task_loop(const TaskRequest& req,
     const auto start_tp = std::chrono::steady_clock::now();
     ecu::notes::AppNotesStore notes_store;
     Value messages = Value::array();
+    for (const auto& [question, response] : req.dialogue) {
+        Value u = Value::object(), a = Value::object();
+        u["role"] = "user";
+        u["content"] = question;
+        a["role"] = "assistant";
+        a["content"] = response;
+        messages.as_array().push_back(std::move(u));
+        messages.as_array().push_back(std::move(a));
+    }
     {
         Value u = Value::object();
         u["role"] = "user";
@@ -893,6 +1227,7 @@ TaskResult run_task_loop(const TaskRequest& req,
 
     TaskStream stream;
     if (req.max_seconds > 0) stream.deadline = start_tp + std::chrono::seconds(req.max_seconds);
+    bool retrying_provider = false;
     auto timeout = [&] {
         res.status = "timeout";
         res.summary = "任务已达到超时上限";
@@ -907,8 +1242,10 @@ TaskResult run_task_loop(const TaskRequest& req,
         u["content"] = std::move(feedback);
         history.push_back(std::move(a));
         history.push_back(std::move(u));
-        // Keep the task plus seven complete pairs across privacy holds.
-        if (history.size() > 15) history.erase(history.begin() + 1, history.begin() + 3);
+        // Never trim the pending question or the user's reply during a long follow-up.
+        const auto first_step = 1 + 2 * req.dialogue.size();
+        if (history.size() > first_step + 14)
+            history.erase(history.begin() + first_step, history.begin() + first_step + 2);
     };
     int consecutive_refusals = 0;
     const auto navigation_url = simple_navigation_url(req.text);
@@ -917,7 +1254,7 @@ TaskResult run_task_loop(const TaskRequest& req,
     enum class Navigation { idle, focused, filled, submitted };
     auto navigation = Navigation::idle;
     bool guarded_route = false;
-    const bool form_only = [&] {
+    const bool form_only = req.inherited_form_only || [&] {
         std::string lower = req.text;
         for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         for (std::string_view hint : {"不要回车", "不要按回车", "不用回车", "不按回车", "不要提交", "不提交",
@@ -944,8 +1281,18 @@ TaskResult run_task_loop(const TaskRequest& req,
         }
         return false;
     }();
+    res.form_only = form_only;
     bool address_bar = false;
     bool awaiting_navigation = false;
+    struct PendingCheckbox {
+        CheckboxRow before;
+        std::string table, app;
+        int64_t generation;
+        uint64_t seq;
+        int width, height;
+        unsigned retries = 0;
+    };
+    std::optional<PendingCheckbox> pending_checkbox;
     int observations_in_a_row = 0;
     while (!cancelled.load()) {
         if (req.max_turns > 0 && res.turns >= req.max_turns) {
@@ -987,6 +1334,38 @@ TaskResult run_task_loop(const TaskRequest& req,
         if (stream.expired()) return timeout();
         if (host.frame_current && !host.frame_current()) continue;
 
+        // AXPress can acknowledge before the widget updates. Never return to
+        // inference (even for a coordinate click or a premature done) while
+        // a state-setting command is in flight. Only observations may retry.
+        if (pending_checkbox) {
+            auto& p = *pending_checkbox;
+            const CheckboxRow* current = nullptr;
+            const bool fresh = frame->app_only && frame->target_app == p.app &&
+                frame->hold_generation == p.generation && frame->seq > p.seq &&
+                frame->width == p.width && frame->height == p.height &&
+                !frame->native_table_id.empty() && frame->native_table_id != p.table;
+            if (fresh) {
+                for (const auto& candidate : frame->checkboxes) {
+                    if (!p.before.same_slot(candidate)) continue;
+                    if (current) { current = nullptr; break; }
+                    current = &candidate;
+                }
+            }
+            if (current && current->on != p.before.on) {
+                pending_checkbox.reset();
+            } else if (current && p.retries < 2 && host.require_new_frame) {
+                ++p.retries;
+                p.table = frame->native_table_id;
+                p.seq = frame->seq;
+                host.require_new_frame(frame->seq);
+                continue;
+            } else {
+                res.status = "stopped";
+                res.summary = "已发送一次复选框操作，暂未确认同一选项达到目标状态。已暂停，请核对，避免重复点击。";
+                return res;
+            }
+        }
+
         ++res.turns;
         if (host.on_progress) host.on_progress("active", "第 " + std::to_string(res.turns) + " 轮规划中", res.turns);
         const std::vector<std::string> app_notes =
@@ -1023,6 +1402,11 @@ TaskResult run_task_loop(const TaskRequest& req,
         } else {
             sys_prompt = build_system_prompt(frame->width, frame->height, req.mode, app_notes, &*frame, form_only);
         }
+        sys_prompt += "缺少用户选择或信息时，单独输出 note \"具体问题\" 并等待回答。不要用 say 或 done 提问。"
+                      "不要索取密码、验证码或密钥。任何回答都不能替代系统安全确认。\n";
+        if (!req.dialogue.empty()) {
+            sys_prompt += "用户正在回复上轮消息。依据新画面、原目标及最新回答继续，保留之前的限制，不重复已完成或结果未明的操作。\n";
+        }
         if (!frame->target_app.empty() && !guarded_route) {
             sys_prompt += "应用名（数据）：" + json::dump(Value(frame->target_app)) + "\n";
         }
@@ -1036,14 +1420,19 @@ TaskResult run_task_loop(const TaskRequest& req,
             sys_prompt += "连续重看仍未推进。对照完成条件，检查弹窗、焦点、遮挡和滚动位置。"
                           "仍在加载或投递结果不明时不重发，若需用户介入请说明具体障碍。\n";
         }
+        if (retrying_provider) {
+            sys_prompt += "上一次模型响应中断，其中的操作没有执行。根据最新画面重新判断，只给出当前必要的一步，不续写旧回复。\n";
+        }
         bool got_done = false;
         bool got_note = false;
+        bool model_note = false;
         bool reconsider = false;
         bool reobserve = false;
         bool observe_only = false;
         bool interrupted = false;
         std::string considered;
         std::string finish_text;
+        std::string spoken_result;
         std::string failure_detail;
         std::vector<std::string> turn_feedback;
         const auto stale = [&] { return host.frame_current && !host.frame_current(); };
@@ -1075,148 +1464,294 @@ TaskResult run_task_loop(const TaskRequest& req,
                                                         "仅重新查看最新共享画面，本轮未发送输入。");
                     return false;
                 }
-                auto parsed = ecu::commands::parse_line(line);
-                if (!parsed || std::holds_alternative<ecu::commands::ParseError>(*parsed)) {
-                    turn_feedback.push_back("语法错误，未发送。只写纯文本命令，参数用空格分隔，文本用英文双引号，不加序号或解释。");
-                    // A malformed first line cannot authorize a later Return or done.
-                    reconsider = true;
-                    failure_detail = "指令格式错误";
-                    return false;
-                }
-                const auto& pcmd = std::get<ecu::commands::ParsedCommand>(*parsed);
-                if (pcmd.verb == "done") {
-                    if (guarded_route && (navigation == Navigation::focused || navigation == Navigation::filled)) {
+                auto process_primitive = [&](const std::string& prim_line, const std::string& route,
+                                             bool allow_browser_chain, bool allow_submit_chain,
+                                             bool skip_feedback_wait) -> bool {
+                    if (cancelled.load() || stream.expired() || stale() || got_done || got_note ||
+                        reconsider || reobserve || interrupted) return false;
+                    std::string line = prim_line;
+                    const CheckboxRow* setting_checkbox = nullptr;
+#ifdef __APPLE__
+                    if (line.substr(0, line.find_first_of(" \t")) == "set_checked") {
+                        if (sent_input) {
+                            reobserve = true;
+                            turn_feedback.push_back("已发送过输入，请重新查看控件状态。");
+                            return false;
+                        }
+                        // This is a planner-local precondition on an ordinary press.
+                        // The public command language, table token, safety checks,
+                        // confirmation and execution-time AX revalidation still apply.
+                        int64_t n = 0;
+                        constexpr std::string_view prefix = "set_checked #";
+                        const auto split = line.find_last_of(' ');
+                        const bool well_formed = [&] {
+                            if (!line.starts_with(prefix) || split == std::string::npos || split <= prefix.size() ||
+                                line[prefix.size()] == '0' || (!line.ends_with(" on") && !line.ends_with(" off"))) return false;
+                            const auto* end = line.data() + split;
+                            const auto parsed = std::from_chars(line.data() + prefix.size(), end, n);
+                            return parsed.ec == std::errc() && parsed.ptr == end && n > 0;
+                        }();
+                        const auto box = std::find_if(frame->checkboxes.begin(), frame->checkboxes.end(),
+                            [n](const auto& row) { return row.n == n; });
+                        if (!well_formed || route != "background" || !frame->app_only || form_only ||
+                            frame->browser_address_guard || frame->native_table_id.empty() ||
+                            frame->native_controls_text.empty() || box == frame->checkboxes.end() ||
+                            std::count_if(frame->checkboxes.begin(), frame->checkboxes.end(),
+                                [&](const auto& item) { return item.same_slot(*box); }) != 1) {
+                            reconsider = true;
+                            failure_detail = "未发送。请核对本轮单窗表内可用的复选框、编号及已知状态，不能改用坐标猜测。";
+                            turn_feedback.push_back(failure_detail);
+                            return false;
+                        }
+                        if (box->on == line.ends_with(" on")) {
+                            reobserve = true;
+                            observe_only = true;
+                            turn_feedback.push_back("本轮表中已是目标状态，没有点击。核对新表再继续。");
+                            return false;
+                        }
+                        setting_checkbox = &*box;
+                        line = "press #" + std::to_string(n);
+                    }
+#endif
+                    auto parsed = ecu::commands::parse_line(line);
+                    if (!parsed || std::holds_alternative<ecu::commands::ParseError>(*parsed)) {
+                        turn_feedback.push_back("语法错误，未发送。只写纯文本命令，参数用空格分隔，文本用英文双引号，不加序号或解释。");
+                        // A malformed first line cannot authorize a later Return or done.
                         reconsider = true;
-                        failure_detail = "地址栏操作尚未完成，请核对回执后继续。";
-                        turn_feedback.push_back(failure_detail);
+                        failure_detail = "指令格式错误";
                         return false;
                     }
-                    if (sent_input) {
-                        // A streamed tail cannot have seen the result of its own actions.
-                        reobserve = true;
-                        turn_feedback.push_back("已操作，请根据更新后的画面核对，再决定是否完成。");
+                    const auto& pcmd = std::get<ecu::commands::ParsedCommand>(*parsed);
+                    if (pcmd.verb == "done") {
+                        if (guarded_route && (navigation == Navigation::focused || navigation == Navigation::filled)) {
+                            reconsider = true;
+                            failure_detail = "地址栏操作尚未完成，请核对回执后继续。";
+                            turn_feedback.push_back(failure_detail);
+                            return false;
+                        }
+                        if (sent_input) {
+                            // A streamed tail cannot have seen the result of its own actions.
+                            reobserve = true;
+                            turn_feedback.push_back("已操作，请根据更新后的画面核对，再决定是否完成。");
+                            return false;
+                        }
+                        got_done = true;
+                        finish_text = pcmd.args.get("text") ? pcmd.args.get("text")->as_string_or("完成") : "完成";
+                        if (host.owner_conversation && !spoken_result.empty() &&
+                            (finish_text.empty() || finish_text == "完成" || finish_text == "已完成" ||
+                             finish_text == "任务已完成" || finish_text == "done" || finish_text == "Done")) {
+                            finish_text = spoken_result;
+                        }
                         return false;
                     }
-                    got_done = true;
-                    finish_text = pcmd.args.get("text") ? pcmd.args.get("text")->as_string_or("完成") : "完成";
-                    return false;
-                }
-                if (pcmd.verb == "note") {
-                    got_note = true;
-                    finish_text = pcmd.args.get("text") ? pcmd.args.get("text")->as_string_or("需要处理") : "需要处理";
-                    return false;
-                }
-                if (pcmd.verb == "say") {
-                    std::string s = pcmd.args.get("text") ? pcmd.args.get("text")->as_string_or("") : "";
-                    if (!s.empty() && host.on_say) host.on_say(s);
-                    turn_feedback.push_back(raw_line + " (ok)");
-                    return true;
-                }
-                if (req.mode == "guide" && !pcmd.is_guide_safe()) {
-                    turn_feedback.push_back("引导模式已忽略输入。");
-                    return true;
-                }
-                if (host.execute_line) {
-                    const auto* keys = pcmd.verb == "press" ? pcmd.args.get("keys") : nullptr;
-                    const bool location_key = keys && keys->is_array() && keys->as_array().size() == 2 &&
-                        keys->as_array()[0].as_string_or("") == "cmd" && keys->as_array()[1].as_string_or("") == "l";
-                    const bool enter_key = keys && keys->is_array() && keys->as_array().size() == 1 &&
-                        keys->as_array()[0].as_string_or("") == "return";
-                    const auto* text = pcmd.args.get("text");
-                    const bool typed = pcmd.verb == "type" || pcmd.verb == "el_type";
-                    const bool url = typed && text && text->is_string() &&
-                        (starts_with_ci(text->as_string(), "https://") || starts_with_ci(text->as_string(), "http://"));
-                    // Never blindly replay a browser submission, including when
-                    // the first post-input frame still shows the previous page.
-                    if (enter_key && awaiting_navigation) {
-                        reconsider = true;
-                        failure_detail = "已发送回车，未重复提交。请核对页面或等待导航结果";
-                        turn_feedback.push_back(failure_detail);
+                    if (pcmd.verb == "note") {
+                        got_note = true;
+                        model_note = true;
+                        finish_text = pcmd.args.get("text") ? pcmd.args.get("text")->as_string_or("需要处理") : "需要处理";
                         return false;
                     }
-                    std::optional<BrowserGuard> guard;
-                    // Return is also a submit key outside browsers. Include
-                    // modified Return, key holds and explicit newline payloads.
-                    const auto* held_key = pcmd.verb == "hold" ? pcmd.args.get("key") : nullptr;
-                    const bool submits = (held_key && held_key->as_string_or("") == "return") ||
-                        (keys && keys->is_array() && std::any_of(keys->as_array().begin(), keys->as_array().end(),
-                            [](const Value& k) { return k.as_string_or("") == "return"; }));
-                    if (form_only && (submits || (typed && text && text->as_string_or("").find_first_of("\r\n") != std::string::npos))) {
+                    if (pcmd.verb == "say") {
+                        std::string s = pcmd.args.get("text") ? pcmd.args.get("text")->as_string_or("") : "";
+                        // Some models use say even when explicitly asking the owner.
+                        // In that case no subsequent action in this turn may run.
+                        spoken_result = trim_line(s);
+                        if (host.owner_conversation && (spoken_result.ends_with("?") || spoken_result.ends_with("？"))) {
+                            got_note = model_note = true;
+                            finish_text = spoken_result;
+                            return false;
+                        }
+                        if (!s.empty() && host.on_say) host.on_say(s);
+                        turn_feedback.push_back(prim_line + " (ok)");
+                        return true;
+                    }
+                    if (req.mode == "guide" && !pcmd.is_guide_safe()) {
+                        turn_feedback.push_back("引导模式已忽略输入。");
+                        return true;
+                    }
+                    if (host.execute_line) {
+                        const auto* keys = pcmd.verb == "press" ? pcmd.args.get("keys") : nullptr;
+                        const bool location_key = keys && keys->is_array() && keys->as_array().size() == 2 &&
+                            keys->as_array()[0].as_string_or("") == "cmd" && keys->as_array()[1].as_string_or("") == "l";
+                        const bool new_tab_key = keys && keys->is_array() && keys->as_array().size() == 2 &&
+                            keys->as_array()[0].as_string_or("") == "cmd" && keys->as_array()[1].as_string_or("") == "t";
+                        const bool enter_key = keys && keys->is_array() && keys->as_array().size() == 1 &&
+                            keys->as_array()[0].as_string_or("") == "return";
+                        const auto* text = pcmd.args.get("text");
+                        const bool typed = pcmd.verb == "type" || pcmd.verb == "el_type";
+                        const bool url = typed && text && text->is_string() &&
+                            (starts_with_ci(text->as_string(), "https://") || starts_with_ci(text->as_string(), "http://"));
+                        // Never blindly replay a browser submission, including when
+                        // the first post-input frame still shows the previous page.
+                        if (enter_key && awaiting_navigation) {
+                            reconsider = true;
+                            failure_detail = "已发送回车，未重复提交。请核对页面或等待导航结果";
+                            turn_feedback.push_back(failure_detail);
+                            return false;
+                        }
+                        std::optional<BrowserGuard> guard;
+                        // Return is also a submit key outside browsers. Include
+                        // modified Return, key holds and explicit newline payloads.
+                        const auto* held_key = pcmd.verb == "hold" ? pcmd.args.get("key") : nullptr;
+                        const bool submits = (held_key && held_key->as_string_or("") == "return") ||
+                            (keys && keys->is_array() && std::any_of(keys->as_array().begin(), keys->as_array().end(),
+                                [](const Value& k) { return k.as_string_or("") == "return"; }));
+                        if (form_only && (submits || (typed && text && text->as_string_or("").find_first_of("\r\n") != std::string::npos))) {
+                            got_note = true;
+                            finish_text = "已按要求拦截提交。请核对已填写的内容。";
+                            return false;
+                        }
+                        if (guarded_route) {
+                            const bool focus = route == "background" && navigation == Navigation::idle && location_key;
+                            if (route == "background" && navigation == Navigation::focused &&
+                                pcmd.verb == "type" && text && text->as_string_or("") == navigation_url) {
+                                guard = BrowserGuard{BrowserGuard::Kind::fill, navigation_url};
+                            } else if (route == "background" && navigation == Navigation::filled && enter_key) {
+                                guard = BrowserGuard{BrowserGuard::Kind::submit, navigation_url};
+                            } else if (!focus) {
+                                reconsider = true;
+                                failure_detail = "地址栏操作次序、模式或网址不匹配，后续指令未发送。请核对执行结果。";
+                                turn_feedback.push_back(failure_detail);
+                                return false;
+                            }
+                        }
+                        const std::string table_id = pcmd.is_element_ref() ? frame->native_table_id : std::string{};
+                        auto result = host.execute_line(line, route, table_id, guard ? &*guard : nullptr);
+                        if (result.state == ActionReply::State::interrupted) {
+                            interrupted = true;
+                            failure_detail = result.feedback;
+                            return false;
+                        }
+                        if (result.state == ActionReply::State::refused) {
+                            if (guard) {
+                                got_note = true;
+                                finish_text = "无法核对原生地址栏、窗口或网址，已暂停。没有重试输入或提交。";
+                                return false;
+                            }
+                            reconsider = true;
+                            failure_detail = result.feedback;
+                            turn_feedback.push_back((automatic ? (route == "drive" ? "前台 · " : "后台 · ") : "") + result.feedback);
+                            return false;
+                        }
+                        if (result.state == ActionReply::State::executed && req.mode != "guide" &&
+                            req.mode != "dry-run" && pcmd.verb != "wait") sent_input = true;
+                        if (automatic) {
+                            result.feedback = (route == "drive" ? "前台 · " : "后台 · ") + result.feedback;
+                            consecutive_refusals = 0;
+                            if (result.changed && *result.changed) result.feedback += " [画面已变化]";
+                        } else {
+                            consecutive_refusals = 0;
+                        }
+                        if (sent_input && !skip_feedback_wait && !result.changed) result.feedback += " [回执时尚无新画面，核对本轮新图]";
+                        if (sent_input && result.changed && !*result.changed) {
+                            result.feedback += (automatic && !frame->app_only && route == "background" && pcmd.verb == "click")
+                                ? " [画面未变化，先核对实际效果，勿重复后台点击；确认未生效可改用 drive click 或快捷键]"
+                                : " [画面未变化，先核对实际效果，勿重复投递]";
+                        }
+                        turn_feedback.push_back(result.feedback);
+                        if (setting_checkbox) {
+                            pending_checkbox = PendingCheckbox{*setting_checkbox, frame->native_table_id,
+                                frame->target_app, frame->hold_generation, frame->seq, frame->width, frame->height};
+                            turn_feedback.push_back("复选框动作已发出。用新表核对该选项，不能凭回执认定完成。");
+                            reobserve = true;
+                            return false;
+                        }
+                        // A streamed suffix cannot see a change of focus or a navigation.
+                        // End just this turn at the boundary. Do not insert a Return.
+                        if (sent_input) {
+                            if (pcmd.verb == "open") {
+                                reobserve = true;
+                                return false;
+                            }
+                            const bool browser = chromium || address_bar || url || new_tab_key;
+                            if (location_key || new_tab_key || typed || pcmd.verb == "el_focus") awaiting_navigation = false;
+                            if (((location_key || new_tab_key) && (chromium || !navigation_url.empty() || allow_browser_chain)) || url) address_bar = true;
+                            if (skip_feedback_wait && !guarded_route) {
+                                return true;
+                            }
+                            if (browser && enter_key) {
+                                awaiting_navigation = true;
+                                address_bar = false;
+                                turn_feedback.push_back("回车已发送。核对目标页面，加载中仅 observe，不重复提交。");
+                            }
+                            if (guarded_route) {
+                                navigation = location_key ? Navigation::focused :
+                                    (enter_key ? Navigation::submitted : Navigation::filled);
+                                // Continue only with a fresh post-receipt frame. If it
+                                // arrives later, observe() applies the same fence.
+                                if (!enter_key && result.changed.has_value()) return true;
+                                reobserve = true;
+                                return false;
+                            }
+                            if (allow_browser_chain && !enter_key && result.changed.has_value()) {
+                                return true;
+                            }
+                            if (allow_submit_chain && !enter_key && !address_bar && !url && result.changed.has_value()) {
+                                return true;
+                            }
+                            if (location_key || new_tab_key || (browser && (typed || enter_key || pcmd.verb == "el_focus"))) {
+                                reobserve = true;
+                                return false;
+                            }
+                        }
+                    }
+                    return !cancelled.load();
+                };
+
+                auto macro = expand_macro_line(line, frame->width, frame->height, false);
+                if (macro.is_macro) {
+                    if (req.mode == "guide") {
+                        turn_feedback.push_back("引导模式已忽略组合输入。");
+                        return true;
+                    }
+                    if (form_only && (macro.submits || macro.text.find_first_of("\r\n") != std::string::npos)) {
                         got_note = true;
                         finish_text = "已按要求拦截提交。请核对已填写的内容。";
                         return false;
                     }
+                    if (!macro.err.empty() || macro.steps.empty()) {
+                        turn_feedback.push_back(macro.err.empty() ? "组合指令无效，未发送。" : macro.err);
+                        reconsider = true;
+                        failure_detail = macro.err.empty() ? "组合指令无效" : macro.err;
+                        return false;
+                    }
                     if (guarded_route) {
-                        const bool focus = route == "background" && navigation == Navigation::idle && location_key;
-                        if (route == "background" && navigation == Navigation::focused &&
-                            pcmd.verb == "type" && text && text->as_string_or("") == navigation_url) {
-                            guard = BrowserGuard{BrowserGuard::Kind::fill, navigation_url};
-                        } else if (route == "background" && navigation == Navigation::filled && enter_key) {
-                            guard = BrowserGuard{BrowserGuard::Kind::submit, navigation_url};
-                        } else if (!focus) {
+                        if (macro.verb == "new_tab_url") {
+                            reconsider = true;
+                            failure_detail = "受保护地址栏任务不支持新开标签页";
+                            turn_feedback.push_back(failure_detail);
+                            return false;
+                        }
+                        if (macro.verb == "click_type_enter") {
+                            reconsider = true;
+                            failure_detail = "受保护地址栏任务不支持组合提交";
+                            turn_feedback.push_back(failure_detail);
+                            return false;
+                        }
+                        if (macro.verb == "goto_url" &&
+                            (route != "background" || navigation != Navigation::idle || macro.text != navigation_url)) {
                             reconsider = true;
                             failure_detail = "地址栏操作次序、模式或网址不匹配，后续指令未发送。请核对执行结果。";
                             turn_feedback.push_back(failure_detail);
                             return false;
                         }
                     }
-                    const std::string table_id = pcmd.is_element_ref() ? frame->native_table_id : std::string{};
-                    auto result = host.execute_line(line, route, table_id, guard ? &*guard : nullptr);
-                    if (result.state == ActionReply::State::interrupted) {
-                        interrupted = true;
-                        failure_detail = result.feedback;
-                        return false;
-                    }
-                    if (result.state == ActionReply::State::refused) {
-                        if (guard) {
-                            got_note = true;
-                            finish_text = "无法核对原生地址栏、窗口或网址，已暂停。没有重试输入或提交。";
-                            return false;
-                        }
-                        reconsider = true;
-                        failure_detail = result.feedback;
-                        turn_feedback.push_back((automatic ? (route == "drive" ? "前台 · " : "后台 · ") : "") + result.feedback);
-                        return false;
-                    }
-                    if (result.state == ActionReply::State::executed && req.mode != "guide" &&
-                        req.mode != "dry-run" && pcmd.verb != "wait") sent_input = true;
-                    if (automatic) {
-                        result.feedback = (route == "drive" ? "前台 · " : "后台 · ") + result.feedback;
-                        consecutive_refusals = 0;
-                        if (result.changed && *result.changed) result.feedback += " [画面已变化]";
-                    } else {
-                        consecutive_refusals = 0;
-                    }
-                    if (sent_input && !result.changed) result.feedback += " [回执时尚无新画面，核对本轮新图]";
-                    if (sent_input && result.changed && !*result.changed) result.feedback += " [画面未变化，先核对实际效果，勿重复投递]";
-                    turn_feedback.push_back(result.feedback);
-                    // A streamed suffix cannot see a change of focus or a navigation.
-                    // End just this turn at the boundary. Do not insert a Return.
-                    if (sent_input) {
-                        const bool browser = chromium || address_bar || url;
-                        if (location_key || typed || pcmd.verb == "el_focus") awaiting_navigation = false;
-                        if ((location_key && (chromium || !navigation_url.empty())) || url) address_bar = true;
-                        if (browser && enter_key) {
-                            awaiting_navigation = true;
-                            address_bar = false;
-                            turn_feedback.push_back("回车已发送。核对目标页面，加载中仅 observe，不重复提交。");
-                        }
-                        if (guarded_route) {
-                            navigation = location_key ? Navigation::focused :
-                                (enter_key ? Navigation::submitted : Navigation::filled);
-                            // Continue only with a fresh post-receipt frame. If it
-                            // arrives later, observe() applies the same fence.
-                            if (!enter_key && result.changed.has_value()) return true;
-                            reobserve = true;
-                            return false;
-                        }
-                        if (location_key || (browser && (typed || enter_key || pcmd.verb == "el_focus"))) {
-                            reobserve = true;
-                            return false;
+                    for (size_t si = 0; si < macro.steps.size(); ++si) {
+                        const bool non_final = !guarded_route && (si + 1 < macro.steps.size());
+                        if (host.set_next_feedback_skip) host.set_next_feedback_skip(non_final);
+                        const bool ok = process_primitive(macro.steps[si], route,
+                                                          macro.allow_browser_chain, macro.allow_submit_chain,
+                                                          non_final);
+                        if (host.set_next_feedback_skip) host.set_next_feedback_skip(false);
+                        if (!ok) return false;
+                        if (non_final && host.set_next_feedback_skip && !cancelled.load()) {
+                            const int settle_ms = (macro.verb == "new_tab_url" && si == 0) ? 160
+                                : ((macro.verb == "goto_url" || macro.verb == "find_text") && si == 0) ? 50 : 20;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
                         }
                     }
+                    return !cancelled.load();
                 }
-                return !cancelled.load();
+                return process_primitive(line, route, false, false, false);
             },
             cancelled, nullptr);
 
@@ -1237,6 +1772,7 @@ TaskResult run_task_loop(const TaskRequest& req,
         if (stream.expired()) return timeout();
         if (guarded_route && got_note) {
             res.status = "stopped";
+            if (model_note && !stale()) res.reply_kind = "question";
             res.summary = finish_text;
             return res;
         }
@@ -1267,17 +1803,26 @@ TaskResult run_task_loop(const TaskRequest& req,
             return res;
         }
         if (!stream_err.empty()) {
+            if (stream.retry_observation && !retrying_provider && !sent_input && turn_feedback.empty() &&
+                (req.max_turns <= 0 || res.turns < req.max_turns)) {
+                retrying_provider = true;
+                if (host.require_new_frame) host.require_new_frame(frame->seq);
+                continue;
+            }
             res.status = "error";
             res.error = stream_err;
             return res;
         }
+        retrying_provider = false;
         if (got_done) {
             res.status = "done";
+            res.reply_kind = "answer";
             res.summary = finish_text;
             return res;
         }
         if (got_note) {
             res.status = "stopped";
+            if (model_note) res.reply_kind = "question";
             res.summary = finish_text;
             return res;
         }

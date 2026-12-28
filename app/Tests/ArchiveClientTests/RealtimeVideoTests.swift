@@ -521,6 +521,11 @@ extension RealtimeVideoTests {
         receiver.start()
         defer { receiver.stop() }
         try #require(listen.wait(timeout: .now() + 4) == .success)
+        let address = try #require(url)
+        #expect(LocalVideoReceiver.ownsOfferAddress(address))
+        var wrong = try #require(URLComponents(url: address, resolvingAgainstBaseURL: false))
+        wrong.port = wrong.port == 1 ? 2 : 1
+        #expect(!LocalVideoReceiver.ownsOfferAddress(try #require(wrong.url)))
 
         var cfg = SessionConfig()
         cfg.brainURL = URL(string: "ws://127.0.0.1:18765/v1/session")!
@@ -534,21 +539,21 @@ extension RealtimeVideoTests {
         let session = ClientSession(config: cfg, overlay: OverlayController())
         defer { session.close() }
         // Before verification or capturer attachment, startRealtimeVideo must refuse.
-        #expect(!session.startRealtimeVideo(receiver: .local(try #require(url)), allowControl: true))
+        #expect(!session.startRealtimeVideo(receiver: .local(address), allowControl: true))
 
         // Simulate verified local session with a bound ScreenCapturer and takeover monitor.
         session.brainVerified = true
         session.takeoverAvailable = { true }
         session.capturer = ScreenCapturer(options: session.configCapture(), clock: session.clock) { _ in }
-        #expect(session.startRealtimeVideo(receiver: .local(try #require(url)), allowControl: true))
+        #expect(session.startRealtimeVideo(receiver: .local(address), allowControl: true))
         // Duplicate start while active must refuse.
-        #expect(!session.startRealtimeVideo(receiver: .local(try #require(url)), allowControl: true))
+        #expect(!session.startRealtimeVideo(receiver: .local(address), allowControl: true))
 
         // Privacy hold (e.g., focused password field without bounds) must immediately revoke realtime video.
         session.heldFrames(.noBounds, since: session.clock.now())
         // After hold clears and frames resume, stale old channel stays closed and a new one can start.
         session.heldFrames(nil, since: 0)
-        #expect(session.startRealtimeVideo(receiver: .local(try #require(url)), allowControl: true))
+        #expect(session.startRealtimeVideo(receiver: .local(address), allowControl: true))
     }
 
     @Test func testCaptureQualityPresetsAndScaledVideoRendererWatermark() throws {

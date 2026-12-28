@@ -38,7 +38,7 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>Wingpin 需要查看你共享的屏幕或窗口，以定位目标和核对操作。</string>
+	<string>Wingpin 查看你共享的画面以核对操作。手动开始本机录制时，仅保存所选窗口的画面和该应用的声音。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Wingpin 仅在你按住语音键或使用实时语音时聆听。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
