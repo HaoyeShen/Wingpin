@@ -2,7 +2,7 @@
 
 **Wingpin（WPin）** 是面向 **macOS（Apple Silicon，macOS 14 及以上）** 与 **Windows x64** 的原生桌面助手，不再仅面向 Apple Silicon Mac。输入任务、按住快捷键说话，或从 MCP 客户端发出指令。你选择共享的应用或显示器，Wingpin 观察当前画面、执行动作，再用新画面核对结果。
 
-- **Windows x64（安装包 · `1.3.23.29` / R29）**：**[下载 Setup EXE（7.8 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r29/Wingpin-1.3.23.29-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r29/Wingpin-1.3.23.29-Setup-x64.exe.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23-windows-r29)　[Windows 源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
+- **Windows x64（安装包 · `1.3.24`）**：**[下载 Setup EXE（7.9 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.24)　[Windows 源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
 - **macOS（Apple Silicon · 构建 27）**：**[下载 DMG（22.6 MB）](https://raw.githubusercontent.com/HaoyeShen/Wingpin/3543db9102a2942e17e60c34beecb3148816e8b1/v1.3.23/Wingpin-1.3.23-macOS-arm64.dmg)**　[SHA-256 校验文件](https://raw.githubusercontent.com/HaoyeShen/Wingpin/3543db9102a2942e17e60c34beecb3148816e8b1/v1.3.23/Wingpin-1.3.23-macOS-arm64.dmg.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23)
 
 macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视觉通道；Windows x64 端采用自研 `WPinGfx`、Win32/UIA 原生客户端、WebRTC 与同一套 C++20 后端。两端运行时均无需 Python。
@@ -60,16 +60,16 @@ shasum -a 256 -c Wingpin-1.3.23-macOS-arm64.dmg.sha256
 
 </details>
 
-### Windows x64（安装包 · `1.3.23.29` / R29）
+### Windows x64（安装包 · `1.3.24`）
 
-1. 下载 [Wingpin-1.3.23.29-Setup-x64.exe](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.23-windows-r29/Wingpin-1.3.23.29-Setup-x64.exe) 与 `.sha256` 文件并核对校验值（`53bcc1ae6572b085fc338a4992b278904817c870127662ab64fcf705b46b02c8`）：
+1. 下载 [Wingpin-1.3.24-Setup-x64.exe](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe) 与 `.sha256` 文件并核对校验值（`cc105aead6d3c2ff92b91eb3fd10f71adaa3865a8c7dd5c2a63d1626e6aa4327`）：
 
 ```powershell
-Get-FileHash .\Wingpin-1.3.23.29-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\Wingpin-1.3.24-Setup-x64.exe -Algorithm SHA256
 ```
 
 2. 双击运行原生安装向导（默认安装至 `%LOCALAPPDATA%\Programs\Wingpin`，无需管理员权限，自动保留原有配置与 API 密钥，支持在「应用与功能」中卸载）。安装包暂未经过代码签名，Windows SmartScreen 可能会提示，请先核对来源与校验值。连按两次 `Esc` 可全局急停。
-3. 本版在 R28（默认 TurboJPEG、x264 `CQP=22`、精确 512 项 HWND 映射与跨进程销毁归因、4K 前缀比较）基础上，合入 macOS 视觉风格对齐（`LiquidBackdrop`、`SettingsGlass`、`CanopySwitch`）、点击反馈与指针特效（`ConsolePressFeedback`、`AzurePointer`、`CometTrail`、`ClickSparkView`）、UX4 修复与实时协作/捕获路径更新。已在 Windows 10 Home（Build 19045，8 核，Intel UHD Graphics `D3D11-HW`）完成全量实机验收：隔离安装/卸载（`file_count=26`、`iso_removed=true`）、`--self-test`（`render_p50=6.70 ms`、`55` 截图）、10 组单测/边界/安全测试（`security_guard_test ok=true`）、`microbench`、`--screen`（`Display-GDI 1280×802`）全过；4× 交错非模型延迟 **`160/160 = 100.0% < 50 ms`**、**`157/160 = 98.1% < 20 ms`**（后台 `10.07–15.09 / 14.21–17.64 ms`，实时 `jpeg` `9.99–16.38 / 10.89–18.22 ms`）；Windows 11 及独显环境待实机验收。更多说明与构建方式见 [`codex/windows-1.3.23`](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)。
+3. 本版在 `1.3.23.29`（R29）基础上新增 `Display-DXGI` 整屏抓帧（`0.1–9.6 ms`，保留 GDI 回退）、`wpin_password_guard` 多窗口模式、6 类安全组合宏（`click_type`、`click_type_enter`、`replace_text`、`find_text`、`goto_url`、`new_tab_url`）与展开前守卫、宏内免阻塞串联（`skip_feedback`）、Chrome 提示词与 `drive click` 引导、`after_app_launch` `6000 ms` 启动等待、WinHTTP HTTP/2 与 DeepSeek 快速路径、远程可见性切换、任务期间主窗口自动隐藏/恢复、统一深/浅色自定义弹窗，并修复「任务详情」右侧文字裁切。内嵌的 3 个 `V6OPT7` 核心可执行文件已在 Windows 10 22H2（Build 19045.6466，`3024×1898`，`Display-DXGI`，DeepSeek `deepseek-flash`）完成 5 组门禁及真实 Chrome/跨窗实测（`chrome_trace` 双标签提交 `12.32s → 4.08s`、实机 GUI 双标签任务 `19s → 14s`、跨窗任务 `10s → 9s`）；`1.3.24` 安装向导外壳已完成交叉编译与载荷校验（共 25 个文件），尚未在 Win10 重做隔离安装/卸载实跑，Windows 11 及独显环境待验收。更多说明与构建方式见 [`codex/windows-1.3.23`](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)。
 
 ## 第一次使用
 
