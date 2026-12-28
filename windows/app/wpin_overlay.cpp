@@ -102,11 +102,18 @@ void PointerOverlay::notify_decorative() {
     if (on_decorative_changed) on_decorative_changed(decorative_hwnd());
 }
 
+void PointerOverlay::set_remote_visible(bool visible) {
+    if (remote_visible_ == visible) return;
+    remote_visible_ = visible;
+    apply_capture_affinity();
+}
+
 void PointerOverlay::apply_capture_affinity() {
     if (!hwnd_) return;
     if (auto fn = resolve_set_affinity()) {
-        // Mirror macOS recordPointer: exclude private overlays when disabled (and never expose question UI!).
-        const bool allow_record = record_pointer_ && question_.empty();
+        // Mirror macOS recordPointer: exclude private overlays when disabled (and never expose question UI!),
+        // unless remote testing visibility is active.
+        const bool allow_record = remote_visible_ || (record_pointer_ && question_.empty());
         if (allow_record) {
             fn(hwnd_, kWdaNone);
         } else if (!fn(hwnd_, kWdaExcludeFromCapture)) {
@@ -267,12 +274,31 @@ bool EdgeGlowOverlay::init(HINSTANCE inst) {
             destroy();
             return false;
         }
-        // Always exclude private control-edge chrome from capture/recordings (matches macOS OverlayPanel).
+        // Exclude private control-edge chrome from capture/recordings locally; allow remote visibility when enabled.
         if (set_aff) {
-            if (!set_aff(s.hwnd, kWdaExcludeFromCapture)) set_aff(s.hwnd, kWdaMonitor);
+            if (remote_visible_) {
+                set_aff(s.hwnd, kWdaNone);
+            } else if (!set_aff(s.hwnd, kWdaExcludeFromCapture)) {
+                set_aff(s.hwnd, kWdaMonitor);
+            }
         }
     }
     return true;
+}
+
+void EdgeGlowOverlay::set_remote_visible(bool visible) {
+    if (remote_visible_ == visible) return;
+    remote_visible_ = visible;
+    if (auto set_aff = resolve_set_affinity()) {
+        for (const auto& s : strips_) {
+            if (!s.hwnd) continue;
+            if (remote_visible_) {
+                set_aff(s.hwnd, kWdaNone);
+            } else if (!set_aff(s.hwnd, kWdaExcludeFromCapture)) {
+                set_aff(s.hwnd, kWdaMonitor);
+            }
+        }
+    }
 }
 
 void EdgeGlowOverlay::destroy() {

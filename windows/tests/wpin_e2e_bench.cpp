@@ -423,10 +423,13 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
     };
     const auto first_frame_started = session.snapshot(false);
     bool ever_connected = first_frame_started.connected;
+    const auto is_display_backend = [](std::string_view b) {
+        return b == "Display-GDI" || b == "Display-DXGI";
+    };
     const bool first_frame_ready = wait_for(8000, [&] {
         const auto s = session.snapshot(false);
         ever_connected |= s.connected;
-        return s.connected && s.last_seq && s.capture_backend == "Display-GDI" && !s.privacy_held;
+        return s.connected && s.last_seq && is_display_backend(s.capture_backend) && !s.privacy_held;
     });
     const auto first_frame = session.snapshot(false);
     auto initial_diagnostics = capture_diagnostics(first_frame);
@@ -495,7 +498,7 @@ int screen_benchmark(const fs::path& out, bool low_latency_window) {
                 observation_report();
                 return false;
             }
-            if (!frame.last_seq || frame.privacy_held || frame.capture_backend != "Display-GDI") {
+            if (!frame.last_seq || frame.privacy_held || !is_display_backend(frame.capture_backend)) {
                 last_observe = frame.hold_reason.empty() ? "client_frame_unavailable" : frame.hold_reason;
                 if (frame.privacy_held) last_privacy_reason = last_observe;
                 Sleep(20);

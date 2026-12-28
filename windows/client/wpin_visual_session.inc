@@ -82,7 +82,7 @@
     void accept_visual_result_locked(int64_t id, bool ok, const ecu::json::Value& item) {
         if (id == 0) {
             if (ok) { visual_ready = true; visual_note = "实时视觉控制已就绪。"; }
-            else invalidate_visual_locked("Hub 拒绝了实时控制，请确认后台共享已就绪。");
+            else invalidate_visual_locked("Hub 拒绝了实时控制，请确认共享会话已就绪。");
         } else if (id > 0 && static_cast<uint64_t>(id) == visual_pending_id && visual_forwarded) {
             visual_result = item;
         }
@@ -232,12 +232,14 @@
         std::lock_guard lock(mu);
         if (visual_epoch == desired && !visual_cancel.load() && !paused.load() &&
             hold_reason.empty() && target_is_available() && steady_s() - frame->captured_s <= 0.8) {
+            const std::string visual_mode =
+                (display || cfg.mode == "drive" || cfg.mode == "auto") ? "drive" : "background";
             visual_latest = {frame->seq, frame->width, frame->height, std::move(encoded), target_app,
-                             frame->changed, 0, "background", true, {}, {}, {}, false};
+                             frame->changed, 0, visual_mode, true, {}, {}, {}, false};
             visual_latest_at = frame->captured_s;
             visual_latest_bounds = {frame->win_x, frame->win_y,
                                     frame->win_x + frame->win_w, frame->win_y + frame->win_h};
-            visual_latest_masks = *frame->source_masks;
+            visual_latest_masks = frame->source_masks ? *frame->source_masks : std::vector<MaskRect>{};
             ++visual_verified;
             visual_changed.notify_all();
             return true;
@@ -283,13 +285,24 @@
             invalidate_visual_locked("未取得可验证的 WebRTC 画面或 Hub 就绪回执。");
     }
 
-    std::optional<ecu::planner::FrameSnapshot> observe_visual(uint64_t after, std::string_view epoch) {
+    std::optional<ecu::planner::FrameSnapshot> observe_visual(uint64_t after, double min_at, bool want_change, std::string_view epoch) {
         std::unique_lock lock(mu);
+        auto fresh = [&] {
+            return visual_ready && visual_latest.seq > after && visual_latest_at > min_at &&
+                   steady_s() - visual_latest_at < 0.7;
+        };
         bool available = visual_changed.wait_for(lock, std::chrono::seconds(4), [&] {
-            return visual_cancel.load() || !connected.load() || paused.load() || visual_epoch != epoch ||
-                (visual_ready && visual_latest.seq > after && steady_s() - visual_latest_at < 0.7);
+            return visual_cancel.load() || !connected.load() || paused.load() || visual_epoch != epoch || fresh();
         });
-        if (!available || visual_cancel.load() || !connected.load() || paused.load() || !target_is_available() ||
+        if (available && want_change && fresh() && !visual_latest.changed && !visual_cancel.load() &&
+            connected.load() && !paused.load() && visual_epoch == epoch) {
+            const auto grace_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(display ? 200 : 80);
+            visual_changed.wait_until(lock, grace_end, [&] {
+                return visual_cancel.load() || !connected.load() || paused.load() || visual_epoch != epoch ||
+                       (fresh() && visual_latest.changed);
+            });
+        }
+        if (!available || !fresh() || visual_cancel.load() || !connected.load() || paused.load() || !target_is_available() ||
             visual_epoch != epoch) return {};
         return visual_latest;
     }
@@ -358,6 +371,28 @@
             if (!x || !y || *x < 0 || *x >= width || *y < 0 || *y >= height) return std::nullopt;
             return std::to_string(*x) + " " + std::to_string(*y);
         };
+        if (command.verb == "type") {
+            const auto* tv = command.args.get("text");
+            if (!tv || !tv->is_string()) return std::nullopt;
+            const auto& text = tv->as_string();
+            if (text.empty() || text.size() > 512) return std::nullopt;
+            for (unsigned char ch : text) {
+                if (ch < 0x20 || ch == 0x7F) return std::nullopt;
+            }
+            return "type " + ecu::json::dump(ecu::json::Value(text));
+        }
+        if (command.verb == "press") {
+            const auto* kv = command.args.get("keys");
+            if (!kv || !kv->is_array() || kv->as_array().empty()) return std::nullopt;
+            std::string combo;
+            for (const auto& item : kv->as_array()) {
+                if (!item.is_string() || item.as_string().empty()) return std::nullopt;
+                if (!combo.empty()) combo.push_back('+');
+                combo += item.as_string();
+            }
+            if (combo.empty() || combo.size() > 64) return std::nullopt;
+            return "press " + combo;
+        }
         if (command.verb == "drag") {
             const auto start = point("x1", "y1"), end = point("x2", "y2");
             if (!start || !end) return std::nullopt;
@@ -375,7 +410,8 @@
         return std::nullopt;
     }
 
-    void run_visual_task(std::string id, std::string text, std::string spec, std::string epoch) {
+    void run_visual_task(std::string id, std::string text, std::string spec, std::string epoch,
+                         uint64_t min_seq = 0, double min_at = -1.0) {
         const auto emit = [&](const std::string& state, const std::string& result) {
             if (owner->on_task_update) owner->on_task_update(id, state, result.empty() ? text : text + "\n" + result);
         };
@@ -388,16 +424,20 @@
             const auto provider = ecu::planner::resolve_provider(spec);
             auto turns = ecu::json::Value::array();
             turns.as_array().push_back(ecu::json::Value::Object{{"role", "user"}, {"content", text}});
-            uint64_t observed = 0;
+            uint64_t observed = min_seq;
+            double wait_after = min_at;
+            bool want_change = false;
             for (int step = 0; step < 12 && !visual_cancel.load(); ++step) {
-                const auto frame = observe_visual(observed, epoch);
+                const auto frame = observe_visual(observed, wait_after, want_change, epoch);
+                want_change = false;
                 if (!frame) return finish("stopped", "安全的视频画面已失效。");
                 observed = frame->seq;
                 const auto dimensions = std::to_string(frame->width) + "×" + std::to_string(frame->height);
                 const std::string prompt =
-                    "你只能观察当前已授权的单个窗口，只能根据截图返回一行。图像尺寸 " + dimensions +
+                    std::string("你只能观察") + (display ? "当前已授权的整个屏幕" : "当前已授权的单个窗口") +
+                    "，只能根据截图返回一行。图像尺寸 " + dimensions +
                     "，左上角 (0,0)。动作使用绝对像素整数。允许 click X Y、double X Y、move X Y、"
-                    "scroll X Y DX DY、drag X1 Y1 X2 Y2。滚动量限制在 -1200 到 1200。"
+                    "scroll X Y DX DY、drag X1 Y1 X2 Y2、type \"文本\"、press 组合键。滚动量限制在 -1200 到 1200。"
                     "等待新画面返回 observe；核对目标已达到后返回 done \"结果\"；需用户回答时返回 note \"问题\"。"
                     "每次只提出一个动作，禁止依据旧画面推测。";
                 std::string line;
@@ -414,7 +454,10 @@
                     return visual_cancel.load() || visual_epoch != epoch || !visual_ready || !connected.load() ||
                         paused.load() || !hold_reason.empty() || !target_is_available() || steady_s() - visual_latest_at >= 0.8;
                 }();
-                if (unavailable || !window_masks_current(observed_bounds, observed_masks) ||
+                const bool masks_invalid = display
+                    ? (display_hold_reason() != nullptr)
+                    : !window_masks_current(observed_bounds, observed_masks);
+                if (unavailable || masks_invalid ||
                     steady_s() - captured_at >= 0.8 || visual_cancel.load() || paused.load() || !connected.load())
                     return finish("stopped", "安全的视频画面已失效。");
                 const auto error = ecu::planner::stream_model_turn(provider, prompt, turns, *frame,
@@ -452,6 +495,11 @@
                 std::string detail;
                 const bool executed = send_visual_action(*action, observed, epoch, detail);
                 if (!executed && detail != "stale_frame") return finish("failed", "实时动作未得到确认：" + detail);
+                if (executed) {
+                    wait_after = steady_s();
+                    want_change = true;
+                    request_frame(Impl::FrameRequest::after_posted_input);
+                }
                 turns.as_array().push_back(ecu::json::Value::Object{{"role", "assistant"}, {"content", *action}});
                 turns.as_array().push_back(ecu::json::Value::Object{{"role", "user"},
                     {"content", executed ? "已收到动作回执，请在下一张画面核对结果。" : "画面已失效，未执行。请根据新画面判断。"}});

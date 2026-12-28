@@ -117,6 +117,7 @@ void save_preferences(const AppState& s) {
     data["spark_level"] = (s.spark_level == SparkLevel::Full ? "full" : s.spark_level == SparkLevel::Subtle ? "subtle" : "off");
     data["edge_glow"] = s.edge_glow;
     data["record_pointer"] = s.record_pointer;
+    data["remote_visible_mode"] = s.remote_visible_mode;
     for (size_t i = 0; i < s.shortcuts.size(); ++i) {
         const std::string property = kShortcuts[i].preference;
         data[property] = s.shortcuts[i].enabled;
@@ -175,6 +176,7 @@ void load_preferences(AppState& s) {
     s.show_sparkles = (s.spark_level != SparkLevel::Off);
     s.edge_glow = flag("edge_glow", true);
     s.record_pointer = flag("record_pointer", true);
+    s.remote_visible_mode = integer("remote_visible_mode", 0, 0, 2);
     for (size_t i = 0; i < s.shortcuts.size(); ++i) {
         auto& shortcut = s.shortcuts[i];
         shortcut.enabled = flag(kShortcuts[i].preference, kShortcuts[i].enabled);
@@ -370,7 +372,10 @@ HWND make_edit(HWND parent, int id, bool multiline = false) {
 void move_edit(HWND edit, float scale, Rect r, bool show, HFONT font, const wchar_t* hint) {
     if (!edit) return;
     if (!show) {
-        if (IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
+        if (IsWindowVisible(edit)) {
+            if (GetFocus() == edit) SetFocus(GetParent(edit));
+            ShowWindow(edit, SW_HIDE);
+        }
         return;
     }
     const int x = px(r.x, scale), y = px(r.y, scale), w = px(r.w, scale), h = px(r.h, scale);
@@ -408,18 +413,20 @@ void reset_font(HFONT& font, HWND first, HWND second, float scale) {
 LRESULT paint_edit(AppState& s, HDC dc, HWND edit) {
     const auto p = dashboard_palette(s.dark_effective);
     const bool direct_card = edit && (edit == s.composer_edit || edit == s.reply_edit);
-    const auto fill = native_color(direct_card ? p.cardFill : p.glassFill);
+    const Color surface_bg = p.dark ? Color::hex(0x0D1A30) : Color::hex(0xE8F4FF);
+    const Color fill_color = direct_card
+        ? (p.dark ? Color::hex(0x1E293D) : Color::hex(0xF5F9FF))
+        : p.glassFill;
+    const auto fill = native_surface_color(fill_color, surface_bg);
     SetTextColor(dc, native_color(p.textPrimary));
     SetBkColor(dc, fill);
     if (direct_card) {
-        static HBRUSH card_brush = nullptr;
-        static COLORREF card_bg = CLR_INVALID;
-        if (!card_brush || card_bg != fill) {
-            if (card_brush) DeleteObject(card_brush);
-            card_brush = CreateSolidBrush(fill);
-            card_bg = fill;
+        if (!s.card_edit_brush || s.card_edit_bg != fill) {
+            if (s.card_edit_brush) DeleteObject(s.card_edit_brush);
+            s.card_edit_brush = CreateSolidBrush(fill);
+            s.card_edit_bg = fill;
         }
-        return reinterpret_cast<LRESULT>(card_brush);
+        return reinterpret_cast<LRESULT>(s.card_edit_brush);
     }
     if (!s.edit_brush || s.edit_background != fill) {
         if (s.edit_brush) DeleteObject(s.edit_brush);
@@ -446,25 +453,36 @@ void render_main(AppState& s, bool force) {
     if (!s.main_ready || IsIconic(s.main_hwnd) || (!force && !IsWindowVisible(s.main_hwnd))) return;
     sync_banner_timer(s);
     const float scale = s.main_surf.dpi_scale();
-    CommandList cl;
-    build_main_ui(s, cl, kWinW, kWinH);
-    s.main_surf.render_panel(std::move(cl), &s.last_stats, force);
     const bool confirm = !s.pending_confirm_id.empty();
-    move_edit(s.history_edit, scale, dashboard_history_edit_rect(kWinW),
-              !confirm && s.tab == Tab::History && s.history_detail < 0, s.main_font,
-              s.lang == Lang::Zh ? L"搜索任务" : L"Search tasks");
+    const bool history_page = !confirm && s.tab == Tab::History && s.history_detail < 0;
     const bool model_page = !confirm && s.tab == Tab::Models && !s.active_display;
+    const bool task_key_visible = model_page && kProviderEnv[s.provider_idx][0];
+    // Hide outgoing native child EDITs before D3D11 Present() so the newly
+    // rendered page immediately paints over their former bounds without overlap.
+    if (!history_page) move_edit(s.history_edit, scale, {}, false, s.main_font, L"");
     if (!model_page) {
         for (HWND edit : {s.task_key_edit, s.live_key_edit}) {
             if (edit && GetWindowTextLengthW(edit) > 0) clear_credential_edit(edit);
         }
+        move_edit(s.model_edit, scale, {}, false, s.main_font, L"");
+        move_edit(s.live_key_edit, scale, {}, false, s.main_font, L"");
     }
-    move_edit(s.model_edit, scale, dashboard_model_edit_rect(kWinW), model_page,
-              s.main_font, s.lang == Lang::Zh ? L"使用提供方默认模型" : L"Provider default");
+    if (!task_key_visible) move_edit(s.task_key_edit, scale, {}, false, s.main_font, L"");
+    CommandList cl;
+    build_main_ui(s, cl, kWinW, kWinH);
+    s.main_surf.render_panel(std::move(cl), &s.last_stats, force);
+    if (history_page) {
+        move_edit(s.history_edit, scale, dashboard_history_edit_rect(kWinW), true, s.main_font,
+                  s.lang == Lang::Zh ? L"搜索任务" : L"Search tasks");
+    }
     const auto* key_hint = s.lang == Lang::Zh ? L"输入新密钥" : L"Enter a new key";
-    move_edit(s.task_key_edit, scale, dashboard_credential_edit_rect(false),
-              model_page && kProviderEnv[s.provider_idx][0], s.main_font, key_hint);
-    move_edit(s.live_key_edit, scale, dashboard_credential_edit_rect(true), model_page, s.main_font, key_hint);
+    if (model_page) {
+        move_edit(s.model_edit, scale, dashboard_model_edit_rect(kWinW), true,
+                  s.main_font, s.lang == Lang::Zh ? L"使用提供方默认模型" : L"Provider default");
+        if (task_key_visible)
+            move_edit(s.task_key_edit, scale, dashboard_credential_edit_rect(false), true, s.main_font, key_hint);
+        move_edit(s.live_key_edit, scale, dashboard_credential_edit_rect(true), true, s.main_font, key_hint);
+    }
 }
 
 void render_popover(AppState& s, bool force) {
@@ -506,7 +524,7 @@ void render_reply(AppState& s, bool force) {
     s.reply_surf.render_panel(std::move(cl), nullptr, force);
 }
 
-void refresh_tray_tooltip(const AppState& s) {
+void refresh_tray_tooltip(const AppState& s, bool reset_cache = false) {
     const auto snap = s.session.snapshot(false);
     std::wstring text = L"Wingpin · ";
     if (snap.privacy_held) text += s.lang == Lang::Zh ? L"隐私暂停" : L"Privacy hold";
@@ -532,9 +550,26 @@ void refresh_tray_tooltip(const AppState& s) {
     }
     text += recording;
     static std::wstring shown;
+    if (reset_cache) shown.clear();
     if (text == shown) return;
     text.copy(icon.szTip, text.size());
     if (Shell_NotifyIconW(NIM_MODIFY, &icon)) shown = std::move(text);
+}
+
+void add_tray_icon(const AppState& s) {
+    if (!s.main_hwnd) return;
+    const auto inst = GetModuleHandleW(nullptr);
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = s.main_hwnd;
+    nid.uID = kTrayID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = kTrayMsg;
+    HICON icon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_WINGPIN));
+    nid.hIcon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"Wingpin");
+    if (!Shell_NotifyIconW(NIM_ADD, &nid)) Shell_NotifyIconW(NIM_MODIFY, &nid);
+    refresh_tray_tooltip(s, true);
 }
 
 void render_panels(AppState& s) {
@@ -801,6 +836,57 @@ bool active_scope_valid(const AppState& s) {
     return s.active_target && IsWindow(s.active_target);
 }
 
+void open_panel(AppState& s, bool reply);
+void sync_decorative_overlays(AppState& s);
+void close_model_catalog(AppState& s);
+
+void hide_wingpin_for_control(AppState& s) {
+    bool hid_any = false;
+    if (!s.auto_hidden_for_task) {
+        s.restore_main_after_task = s.main_hwnd && IsWindowVisible(s.main_hwnd) && !IsIconic(s.main_hwnd);
+        s.restore_popover_after_task = s.popover_open && s.popover_hwnd && IsWindowVisible(s.popover_hwnd);
+        s.auto_hidden_for_task = true;
+    }
+    if (s.model_catalog.hwnd && IsWindowVisible(s.model_catalog.hwnd)) hid_any = true;
+    close_model_catalog(s);
+    if (s.reply_hwnd && IsWindowVisible(s.reply_hwnd)) {
+        ShowWindow(s.reply_hwnd, SW_HIDE);
+        hid_any = true;
+    }
+    if (s.popover_hwnd) {
+        s.popover_open = false;
+        if (IsWindowVisible(s.popover_hwnd)) hid_any = true;
+        ShowWindow(s.popover_hwnd, SW_HIDE);
+    }
+    if (s.main_hwnd && IsWindowVisible(s.main_hwnd)) {
+        ShowWindow(s.main_hwnd, SW_HIDE);
+        hid_any = true;
+    }
+    sync_decorative_overlays(s);
+    if (hid_any) {
+        DwmFlush();
+        DwmFlush();
+    }
+}
+
+void restore_wingpin_after_control(AppState& s) {
+    if (!s.auto_hidden_for_task) return;
+    const bool show_main = s.restore_main_after_task;
+    const bool show_popover = s.restore_popover_after_task;
+    s.auto_hidden_for_task = false;
+    s.restore_main_after_task = false;
+    s.restore_popover_after_task = false;
+    if (show_main && s.main_hwnd) {
+        ShowWindow(s.main_hwnd, IsIconic(s.main_hwnd) ? SW_RESTORE : SW_SHOW);
+    }
+    if (show_popover) {
+        open_panel(s, false);
+    } else if (show_main && s.main_hwnd) {
+        SetForegroundWindow(s.main_hwnd);
+    }
+    sync_decorative_overlays(s);
+}
+
 void end_share(AppState& s) {
     ++share_serial;
     if (s.recording) s.movie.stop();
@@ -820,14 +906,14 @@ void end_share(AppState& s) {
     s.visual_local_note.clear();
     s.pointer_overlay.clear_immediately();
     s.edge_glow_overlay.hide();
+    restore_wingpin_after_control(s);
     std::lock_guard lock(s.events_mutex);
     std::erase_if(s.events, [](const UiEvent& event) { return event.type != EventType::Movie; });
 }
 
 bool confirm_local(AppState& s, const char* zh, const char* en) {
     const auto owner = s.popover_open && GetForegroundWindow() == s.popover_hwnd ? s.popover_hwnd : s.main_hwnd;
-    return MessageBoxW(owner, ecu::win::wide(tr(s.lang, zh, en)).c_str(), L"Wingpin",
-                       MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK;
+    return wpin_dialog(s, owner, "Wingpin", tr(s.lang, zh, en), true, false) == IDOK;
 }
 
 #include "wpin_model_catalog_ui.inc"
@@ -1018,6 +1104,11 @@ void queue_event(AppState& s, UiEvent event) {
 void sync_decorative_overlays(AppState& s) {
     std::vector<HWND> list = s.edge_glow_overlay.decorative_hwnds();
     if (HWND ptr = s.pointer_overlay.decorative_hwnd()) list.push_back(ptr);
+    if (remote_session_visible(&s)) {
+        if (s.main_hwnd) list.push_back(s.main_hwnd);
+        if (s.popover_hwnd) list.push_back(s.popover_hwnd);
+        if (s.reply_hwnd) list.push_back(s.reply_hwnd);
+    }
     s.session.set_decorative_overlays(list);
 }
 
@@ -1077,6 +1168,7 @@ const char* diagnostics_capture_backend(std::string_view name) {
     if (name == "PrintWindow") return "PrintWindow";
     if (name == "PrintWindow-Legacy") return "PrintWindow-Legacy";
     if (name == "Display-GDI") return "Display-GDI";
+    if (name == "Display-DXGI") return "Display-DXGI";
     return nullptr;
 }
 
@@ -1194,6 +1286,9 @@ void open_panel(AppState& s, bool reply) {
     SetWindowPos(panel, HWND_TOPMOST, x, y, w, h, reply ? SWP_NOACTIVATE : 0);
     round_window(panel, w, h, px(reply ? 19 : 23, scale));
     if (!reply) {
+        s.auto_hidden_for_task = false;
+        s.restore_main_after_task = false;
+        s.restore_popover_after_task = false;
         s.popover_open = true;
         s.anim.trigger_popover_open(static_cast<float>(popover_height(s, s.session.snapshot(false))));
     }
@@ -1244,7 +1339,10 @@ void apply_task(AppState& s, const UiEvent& event) {
         s.history[index] = record;
     }
     const bool timing_changed = record_task_timing(s.history_timings[index], event.state, event.observed);
-    if (event.state == "active") hide_reply(s);
+    if (event.state == "active") {
+        hide_reply(s);
+        if (!s.auto_hidden_for_task) hide_wingpin_for_control(s);
+    }
     s.current_state = event.state;
     s.current_task = event.text.substr(0, event.text.find('\n'));
     const auto newline = event.text.find('\n');
@@ -1257,6 +1355,7 @@ void apply_task(AppState& s, const UiEvent& event) {
     if (event.state == "failed") pointer = PointerState::Error;
     if (event.state == "paused" || event.state == "stopped") pointer = PointerState::Paused;
     s.pointer_overlay.set_state(pointer);
+    if (!history_running(event.state)) restore_wingpin_after_control(s);
     update_daily(s);
     if (!history_running(event.state) || timing_changed) save_preferences(s);
 }
@@ -1279,6 +1378,9 @@ void apply_events(AppState& s) {
             close_model_catalog(s);
             s.pending_confirm_id = event.id;
             s.pending_confirm_text = event.text;
+            s.auto_hidden_for_task = false;
+            s.restore_main_after_task = false;
+            s.restore_popover_after_task = false;
             ShowWindow(s.main_hwnd, SW_RESTORE);
             SetForegroundWindow(s.main_hwnd);
             redraw = true;
@@ -1300,6 +1402,7 @@ void apply_events(AppState& s) {
             hide_reply(s);
             if (s.recording) { s.movie.stop(); s.recording = false; }
             set_banner(s, tr(s.lang, "已急停，再次共享才能恢复。", "Stopped. Start a new share to resume."), true);
+            restore_wingpin_after_control(s);
             redraw = true;
         } else if (event.type == EventType::Movie) {
             if (event.id == std::to_string(s.recording_id)) s.recording = false;
@@ -1307,6 +1410,7 @@ void apply_events(AppState& s) {
             redraw = true;
         } else if (event.type == EventType::Error) {
             set_banner(s, event.text, true);
+            if (s.current_state != "active") restore_wingpin_after_control(s);
             redraw = true;
         }
     }
@@ -1338,6 +1442,7 @@ void submit_composer(AppState& s) {
         open_panel(s, true);
         return;
     }
+    hide_wingpin_for_control(s);
     bool submitted = false;
     if (snap.visual_enabled) {
         s.visual_local_note.clear();
@@ -1351,6 +1456,8 @@ void submit_composer(AppState& s) {
         s.current_state = "active";
         s.current_task = text;
         s.answer_dismissed = false;
+    } else {
+        restore_wingpin_after_control(s);
     }
 }
 
@@ -1370,8 +1477,7 @@ bool voice_allowed(AppState& s) {
 
 void show_voice_error(AppState& s, const std::string& error) {
     if (error.empty()) return;
-    MessageBoxW(s.popover_hwnd ? s.popover_hwnd : s.main_hwnd, ecu::win::wide(error).c_str(),
-                L"Wingpin", MB_OK | MB_ICONINFORMATION);
+    wpin_dialog(s, s.popover_hwnd ? s.popover_hwnd : s.main_hwnd, "Wingpin", error, false, false);
 }
 
 bool start_voice(AppState& s) {
@@ -1442,18 +1548,16 @@ void check_shortcut_talk(AppState& s) {
 }
 
 size_t realtime_menu(AppState& s, HWND owner, const std::vector<std::wstring>& items) {
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return items.size();
-    for (size_t i = 0; i < items.size(); ++i)
-        AppendMenuW(menu, MF_STRING, static_cast<UINT_PTR>(i + 1), items[i].c_str());
+    if (items.empty()) return items.size();
+    std::vector<PopupMenuItem> menu_items;
+    menu_items.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        menu_items.push_back({static_cast<UINT>(i + 1), ecu::win::utf8(items[i]), false, true, false});
+    }
     POINT cursor{};
     GetCursorPos(&cursor);
     HWND host = owner ? owner : s.main_hwnd;
-    SetForegroundWindow(host);
-    const UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, cursor.x, cursor.y, 0,
-                                       host, nullptr);
-    PostMessageW(host, WM_NULL, 0, 0);
-    DestroyMenu(menu);
+    const UINT choice = wpin_popup_menu(s, host, cursor, menu_items);
     return choice ? choice - 1 : items.size();
 }
 
@@ -1502,8 +1606,8 @@ bool select_live_microphone(AppState& s, HWND owner) {
 }
 
 bool realtime_available(const AppState& s, const SessionSnapshot& snap) {
-    return s.active_target && snap.connected && !snap.paused && !snap.privacy_held && snap.last_seq &&
-           IsWindow(s.active_target) && s.pending_confirm_id.empty() && s.pending_question_id.empty() &&
+    return active_scope_valid(s) && snap.connected && !snap.paused && !snap.privacy_held && snap.last_seq &&
+           s.pending_confirm_id.empty() && s.pending_question_id.empty() &&
            s.current_state != "active";
 }
 
@@ -1583,23 +1687,31 @@ void toggle_visual_mode(AppState& s) {
         s.session.set_realtime_visual(false, s.visual_local_note);
         return;
     }
-    if (!realtime_available(s, snap) || s.mode != "background" || snap.live_active || snap.live_connecting) {
-        s.visual_local_note = tr(s.lang, "请在后台共享可用窗口，结束当前任务并关闭实时协作。",
-                                  "Share a window in Background mode, finish the current task, and turn off Live collaboration.");
+    const bool mode_ok = s.active_display || s.mode == "auto" || s.mode == "drive" || s.mode == "background";
+    if (!realtime_available(s, snap) || !mode_ok || snap.live_active || snap.live_connecting) {
+        s.visual_local_note = tr(s.lang, "请先共享可用窗口或整个屏幕，结束当前任务并关闭实时协作。",
+                                  "Share an available window or display, finish the current task, and turn off Live collaboration.");
         return;
     }
     const auto target = s.active_target;
+    const auto display = s.active_display;
     const auto serial = share_serial;
     const auto provider = provider_spec(s);
     const auto message = s.lang == Lang::Zh
-        ? "开启实时视觉控制后，提交视觉任务将把经过隐私遮罩的共享窗口画面发送给 " + provider +
-              "。操作仅在本次共享窗口后台执行。"
-        : "Enable realtime visual control? When you submit a visual task, masked frames from the shared window will be sent to " +
-              provider + ". Input stays in the shared window and runs in the background.";
+        ? (display
+            ? "开启实时视觉控制后，提交视觉任务将把经过隐私遮罩的整屏画面发送给 " + provider +
+                  "。已启用前台自动操控，连按两次 Esc 可急停。"
+            : "开启实时视觉控制后，提交视觉任务将把经过隐私遮罩的共享窗口画面发送给 " + provider +
+                  "。已启用自动前后台操控，连按两次 Esc 可急停。")
+        : (display
+            ? "Enable realtime visual control? Masked frames from this display will be sent to " + provider +
+                  ". Foreground control is enabled; press Esc twice to stop."
+            : "Enable realtime visual control? Masked frames from the shared window will be sent to " + provider +
+                  ". Automatic foreground/background control is enabled; press Esc twice to stop.");
     if (!confirm_local(s, message.c_str(), message.c_str())) return;
     const auto after = s.session.snapshot(false);
-    if (target != s.active_target || serial != share_serial || provider != provider_spec(s) ||
-        !realtime_available(s, after) || s.mode != "background" || after.live_active || after.live_connecting) return;
+    if (target != s.active_target || display != s.active_display || serial != share_serial ||
+        provider != provider_spec(s) || !realtime_available(s, after) || after.live_active || after.live_connecting) return;
     s.session.set_realtime_visual(true, s.visual_local_note);
 }
 
@@ -1785,6 +1897,11 @@ void handle_click(AppState& s, int id) {
         }
     } else if (id == 421 && !s.recording && WindowMovieRecorder::is_per_app_audio_supported()) {
         s.record_app_audio = !s.record_app_audio;
+    } else if (id >= kRemoteVisibleBase && id <= kRemoteVisibleBase + 2) {
+        s.remote_visible_mode = id - kRemoteVisibleBase;
+        apply_all_window_affinities(s);
+        sync_decorative_overlays(s);
+        save_preferences(s);
     } else if (id >= 430 && id <= 433) s.experience_deck = id - 430;
     else if (edits_shortcut) {
         SetForegroundWindow(s.main_hwnd);
@@ -1997,7 +2114,7 @@ void init_main_window(AppState& s) {
     SetWindowPos(s.main_hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     round_window(s.main_hwnd, w, h, px(19, scale));
     s.main_ready = init_surface(s.main_hwnd, s.main_surf, scale);
-    protect_window(s.main_hwnd);
+    apply_all_window_affinities(s);
     share_serial = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
 }
 
@@ -2103,22 +2220,14 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!s.deferred_init_done) {
                 s.deferred_init_done = true;
                 const auto inst = GetModuleHandleW(nullptr);
-                NOTIFYICONDATAW nid{};
-                nid.cbSize = sizeof(nid);
-                nid.hWnd = s.main_hwnd;
-                nid.uID = kTrayID;
-                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-                nid.uCallbackMessage = kTrayMsg;
-                HICON icon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_WINGPIN));
-                nid.hIcon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
-                wcscpy_s(nid.szTip, L"Wingpin");
-                Shell_NotifyIconW(NIM_ADD, &nid);
+                add_tray_icon(s);
                 s.sp_tray_ms = startup_now_ms() - s.startup_t0_ms;
                 ensure_main_edits(s);
                 for (size_t i = 0; i < kShortcuts.size(); ++i) sync_shortcut(s, i);
                 refresh_credentials(s);
                 s.pointer_overlay.init(inst);
                 s.edge_glow_overlay.init(inst);
+                apply_all_window_affinities(s);
                 install_callbacks(s);
                 render_main(s);
                 s.sp_deferred_ms = startup_now_ms() - s.startup_t0_ms;
@@ -2249,6 +2358,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         s.pointer_overlay.clear_immediately();
                         s.edge_glow_overlay.hide();
                         if (s.recording) { s.movie.stop(); s.recording = false; }
+                        if (s.auto_hidden_for_task && (snap.paused || !available)) restore_wingpin_after_control(s);
                         if (!available) end_share(s);
                     } else if (s.edge_glow && snap.connected && !snap.paused) {
                         RECT edge_rect{};
@@ -2290,26 +2400,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const auto recording_id = s.recording_id;
                 const auto target = s.active_target;
                 const auto serial = share_serial;
-                HMENU menu = CreatePopupMenu();
-                if (!menu) return 0;
-                AppendMenuW(menu, MF_STRING | (recording_command ? MF_ENABLED : MF_GRAYED), 4,
-                            s.recording ? (en ? L"Stop recording" : L"停止录制")
-                                        : (en ? L"Record shared window…" : L"录制共享窗口…"));
-                AppendMenuW(menu, MF_STRING | (have_recordings() ? MF_ENABLED : MF_GRAYED), 5,
-                            en ? L"Open recordings folder" : L"打开录制目录");
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, 6, en ? L"Getting started…" : L"新手帮助…");
-                AppendMenuW(menu, MF_STRING, 7, en ? L"Sharing permissions…" : L"共享权限…");
-                AppendMenuW(menu, MF_STRING, 1, en ? L"Settings…" : L"设置…");
-                AppendMenuW(menu, MF_STRING, 2, en ? L"Emergency stop (Esc twice)" : L"紧急停止 (Esc×2)");
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, 3, en ? L"Quit" : L"退出");
+                std::vector<PopupMenuItem> tray_items{
+                    {4, s.recording ? (en ? "Stop recording" : "停止录制") : (en ? "Record shared window…" : "录制共享窗口…"), false, recording_command, false},
+                    {5, en ? "Open recordings folder" : "打开录制目录", false, have_recordings(), false},
+                    {0, {}, false, true, true},
+                    {6, en ? "Getting started…" : "新手帮助…", false, true, false},
+                    {7, en ? "Sharing permissions…" : "共享权限…", false, true, false},
+                    {1, en ? "Settings…" : "设置…", false, true, false},
+                    {2, en ? "Emergency stop (Esc twice)" : "紧急停止 (Esc×2)", false, true, false},
+                    {0, {}, false, true, true},
+                    {3, en ? "Quit" : "退出", false, true, false},
+                };
                 POINT pt{};
                 GetCursorPos(&pt);
-                SetForegroundWindow(hwnd);
-                const UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, nullptr);
-                DestroyMenu(menu);
-                PostMessageW(hwnd, WM_NULL, 0, 0);
+                const UINT cmd = wpin_popup_menu(s, hwnd, pt, tray_items);
                 if (cmd == 1 || cmd == 7) {
                     ShowWindow(hwnd, SW_RESTORE);
                     SetForegroundWindow(hwnd);
@@ -2326,14 +2430,13 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (cmd == 5 && have_recordings())
                     ShellExecuteW(hwnd, L"open", recordings_directory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 else if (cmd == 6) {
-                    const wchar_t* help = en
-                        ? L"Choose one window under Sharing permissions and start sharing.\n\n"
-                          L"Left-click the tray icon to type a task or use the microphone. "
-                          L"Right-click to record the shared window. Press Esc twice to stop control."
-                        : L"在「共享权限」选择一个窗口并开始共享。\n\n"
-                          L"左键单击托盘图标可输入任务或使用麦克风。右键可以录制当前共享窗口。连按两次 Esc 可急停。";
-                    MessageBoxW(hwnd, help, en ? L"Getting started with Wingpin" : L"Wingpin 新手帮助",
-                                MB_OK | MB_ICONINFORMATION);
+                    const char* help = en
+                        ? "Choose one window or display under Sharing permissions and start sharing.\n\n"
+                          "Left-click the tray icon to type a task or use the microphone. "
+                          "Right-click to record the shared window. Press Esc twice to stop control."
+                        : "在「共享权限」选择一个窗口或显示器并开始共享。\n\n"
+                          "左键单击托盘图标可输入任务或使用麦克风。右键可以录制当前共享窗口。连按两次 Esc 可急停。";
+                    wpin_dialog(s, hwnd, en ? "Getting started with Wingpin" : "Wingpin 新手帮助", help, false, false);
                 }
             }
             return 0;
@@ -2363,6 +2466,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (s.popover_hwnd) DestroyWindow(s.popover_hwnd);
             for (HFONT font : {s.main_font, s.popover_font, s.reply_font}) if (font) DeleteObject(font);
             if (s.edit_brush) DeleteObject(s.edit_brush);
+            if (s.card_edit_brush) DeleteObject(s.card_edit_brush);
             NOTIFYICONDATAW nid{};
             nid.cbSize = sizeof(nid);
             nid.hWnd = hwnd;
@@ -2373,6 +2477,11 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             PostQuitMessage(0);
             return 0;
         }
+    }
+    static const UINT kTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (kTaskbarCreated && msg == kTaskbarCreated && s.deferred_init_done) {
+        add_tray_icon(s);
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }

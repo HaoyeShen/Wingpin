@@ -8,6 +8,7 @@ int main() { return 0; }
 #define WINVER 0x0603
 #endif
 #include "wpin_inflate.hpp"
+#include "wpin_installer_dialog.hpp"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -32,7 +33,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr wchar_t kVersion[] = L"1.3.23.29";
+constexpr wchar_t kVersion[] = L"1.3.24";
 constexpr int IDR_ICON = 1;
 constexpr int IDR_PAYLOAD = 101;
 
@@ -65,7 +66,7 @@ std::wstring utf8_to_wide(std::string_view s) {
     return out;
 }
 
-std::string wide_to_utf8(std::wstring_view s) {
+[[maybe_unused]] std::string wide_to_utf8(std::wstring_view s) {
     if (s.empty()) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
     if (n <= 0) return {};
@@ -376,7 +377,7 @@ LRESULT CALLBACK setup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                           sc(24, dpi), sc(20, dpi), sc(42, dpi), sc(42, dpi), hwnd, nullptr, inst, nullptr);
             SendMessageW(icon_ctl, STM_SETICON, reinterpret_cast<WPARAM>(ico), 0);
 
-            HWND title = CreateWindowW(L"STATIC", T(L"安装 Wingpin 1.3.23.29", L"Install Wingpin 1.3.23.29"),
+            HWND title = CreateWindowW(L"STATIC", T(L"安装 Wingpin 1.3.24", L"Install Wingpin 1.3.24"),
                                        WS_CHILD | WS_VISIBLE, sc(78, dpi), sc(20, dpi), sc(360, dpi), sc(28, dpi),
                                        hwnd, nullptr, inst, nullptr);
             SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(ui.font_title), TRUE);
@@ -509,8 +510,9 @@ LRESULT CALLBACK setup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 delete err;
                 DestroyWindow(hwnd);
             } else {
-                MessageBoxW(hwnd, err ? err->c_str() : T(L"安装失败。", L"Installation failed."),
-                            L"Wingpin Setup", MB_OK | MB_ICONERROR);
+                wpin_inst_ui::show_dialog(hwnd, T(L"Wingpin 安装程序", L"Wingpin Setup"),
+                                          err ? err->c_str() : T(L"安装失败。", L"Installation failed."),
+                                          false, true, is_zh());
                 delete err;
                 for (HWND c : {ui.path_edit, ui.browse_btn, ui.desk_chk, ui.menu_chk, ui.launch_chk, ui.install_btn, ui.cancel_btn})
                     EnableWindow(c, TRUE);

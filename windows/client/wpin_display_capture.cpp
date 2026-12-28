@@ -1,10 +1,14 @@
 #include "wpin_display_capture.hpp"
 #include "wpin_capture_image.hpp"
+#include "wpin_password_guard.hpp"
 #include "wpin_uia.hpp"
 
 #ifdef _WIN32
+#include <d3d11.h>
 #include <dwmapi.h>
+#include <dxgi1_2.h>
 #include <shellscalingapi.h>
+#include <wrl/client.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
@@ -17,6 +21,9 @@
 #include <functional>
 #include <mutex>
 #include <tuple>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace wpin::client {
 namespace {
@@ -371,35 +378,282 @@ void mask_pixels(uint8_t* pixels, int width, const RECT& mask) {
 }
 
 struct DisplayScale {
-    void nearest(const uint8_t* source, int width, int height, std::vector<uint8_t>& pixels, int dw, int dh) {
-        pixels.resize(static_cast<size_t>(dw) * dh * 4);
-        if (source_width != width || columns.size() != static_cast<size_t>(dw)) {
-            columns.resize(dw);
-            for (int x = 0; x < dw; ++x) columns[x] = x * width / dw * 4;
-            source_width = width;
+    void prepare(int width, int dw) {
+        if (source_width == width && x0.size() == static_cast<size_t>(dw)) return;
+        x0.resize(dw);
+        x1.resize(dw);
+        wx.resize(dw);
+        const int max_x = (width - 1) * 4;
+        for (int x = 0; x < dw; ++x) {
+            const int64_t num = static_cast<int64_t>(x) * 2 * width + width - dw;
+            const int64_t denom = 2 * static_cast<int64_t>(dw);
+            // 7-bit fractional weight in [0, 128] so 255 * 128 + 64 <= 32704 fits int16_t.
+            const int64_t pos = std::clamp<int64_t>(num * 128 / denom, 0, static_cast<int64_t>(width - 1) * 128);
+            const int off = static_cast<int>(pos >> 7) * 4;
+            x0[x] = off;
+            x1[x] = std::min(max_x, off + 4);
+            wx[x] = static_cast<uint16_t>(pos & 127);
         }
+        source_width = width;
+    }
+
+    void resample(const uint8_t* source, int width, int height, std::vector<uint8_t>& pixels, int dw, int dh) {
+        pixels.resize(static_cast<size_t>(dw) * dh * 4);
+        if (width <= 0 || height <= 0 || dw <= 0 || dh <= 0) return;
+        prepare(width, dw);
+        const size_t src_stride = static_cast<size_t>(width) * 4;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i bias = _mm_set1_epi16(64);
+        const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+        const __m128i w128 = _mm_set1_epi16(128);
+#endif
         for (int y = 0; y < dh; ++y) {
-            const auto* row = source + static_cast<size_t>(y * height / dh) * width * 4;
+            const int64_t num = static_cast<int64_t>(y) * 2 * height + height - dh;
+            const int64_t denom = 2 * static_cast<int64_t>(dh);
+            const int64_t pos = std::clamp<int64_t>(num * 128 / denom, 0, static_cast<int64_t>(height - 1) * 128);
+            const int y0 = static_cast<int>(pos >> 7);
+            const int y1 = std::min(height - 1, y0 + 1);
+            const uint16_t wy = static_cast<uint16_t>(pos & 127);
+            const uint16_t iwy = static_cast<uint16_t>(128 - wy);
+            const auto* row0 = source + static_cast<size_t>(y0) * src_stride;
+            const auto* row1 = source + static_cast<size_t>(y1) * src_stride;
             auto* dest = pixels.data() + static_cast<size_t>(y) * dw * 4;
-            for (int x = 0; x < dw; ++x) {
-                const auto* pixel = row + columns[x];
-                std::memcpy(dest + x * 4, pixel, 3);
-                dest[x * 4 + 3] = 255;
+            int x = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+            const __m128i vwy = _mm_set1_epi16(static_cast<short>(wy));
+            const __m128i viwy = _mm_set1_epi16(static_cast<short>(iwy));
+            for (; x + 1 < dw; x += 2) {
+                uint32_t u00a, u01a, u10a, u11a, u00b, u01b, u10b, u11b;
+                std::memcpy(&u00a, row0 + x0[x], 4);
+                std::memcpy(&u01a, row0 + x1[x], 4);
+                std::memcpy(&u10a, row1 + x0[x], 4);
+                std::memcpy(&u11a, row1 + x1[x], 4);
+                std::memcpy(&u00b, row0 + x0[x + 1], 4);
+                std::memcpy(&u01b, row0 + x1[x + 1], 4);
+                std::memcpy(&u10b, row1 + x0[x + 1], 4);
+                std::memcpy(&u11b, row1 + x1[x + 1], 4);
+
+                const __m128i p00 = _mm_unpacklo_epi8(
+                    _mm_unpacklo_epi32(_mm_cvtsi32_si128(static_cast<int>(u00a)), _mm_cvtsi32_si128(static_cast<int>(u00b))), zero);
+                const __m128i p01 = _mm_unpacklo_epi8(
+                    _mm_unpacklo_epi32(_mm_cvtsi32_si128(static_cast<int>(u01a)), _mm_cvtsi32_si128(static_cast<int>(u01b))), zero);
+                const __m128i p10 = _mm_unpacklo_epi8(
+                    _mm_unpacklo_epi32(_mm_cvtsi32_si128(static_cast<int>(u10a)), _mm_cvtsi32_si128(static_cast<int>(u10b))), zero);
+                const __m128i p11 = _mm_unpacklo_epi8(
+                    _mm_unpacklo_epi32(_mm_cvtsi32_si128(static_cast<int>(u11a)), _mm_cvtsi32_si128(static_cast<int>(u11b))), zero);
+
+                const __m128i fxa = _mm_set1_epi16(static_cast<short>(wx[x]));
+                const __m128i fxb = _mm_set1_epi16(static_cast<short>(wx[x + 1]));
+                const __m128i vfx = _mm_unpacklo_epi64(fxa, fxb);
+                const __m128i vifx = _mm_sub_epi16(w128, vfx);
+
+                const __m128i top = _mm_srli_epi16(
+                    _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(p00, vifx), _mm_mullo_epi16(p01, vfx)), bias), 7);
+                const __m128i bot = _mm_srli_epi16(
+                    _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(p10, vifx), _mm_mullo_epi16(p11, vfx)), bias), 7);
+                const __m128i res = _mm_srli_epi16(
+                    _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(top, viwy), _mm_mullo_epi16(bot, vwy)), bias), 7);
+                const __m128i packed = _mm_or_si128(_mm_packus_epi16(res, res), alpha_mask);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(dest + x * 4), packed);
+            }
+#endif
+            for (; x < dw; ++x) {
+                const auto* p00 = row0 + x0[x];
+                const auto* p01 = row0 + x1[x];
+                const auto* p10 = row1 + x0[x];
+                const auto* p11 = row1 + x1[x];
+                const int fx = wx[x];
+                const int ifx = 128 - fx;
+                auto* out = dest + x * 4;
+                for (int c = 0; c < 3; ++c) {
+                    const int top = (p00[c] * ifx + p01[c] * fx + 64) >> 7;
+                    const int bot = (p10[c] * ifx + p11[c] * fx + 64) >> 7;
+                    out[c] = static_cast<uint8_t>((top * iwy + bot * wy + 64) >> 7);
+                }
+                out[3] = 255;
             }
         }
     }
 
     int source_width = 0;
-    std::vector<int> columns;
+    std::vector<int> x0;
+    std::vector<int> x1;
+    std::vector<uint16_t> wx;
 };
 
 }  // namespace
+
+struct DxgiCapture {
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dup;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    HMONITOR bound_monitor = nullptr;
+    RECT bound_rect{};
+    int width = 0;
+    int height = 0;
+    bool has_frame = false;
+    bool failed_permanently = false;
+    std::vector<uint8_t> raw;
+    std::vector<uint8_t> work;
+
+    void clear() {
+        dup.Reset();
+        staging.Reset();
+        ctx.Reset();
+        dev.Reset();
+        bound_monitor = nullptr;
+        bound_rect = {};
+        width = 0;
+        height = 0;
+        has_frame = false;
+        if (!raw.empty()) SecureZeroMemory(raw.data(), raw.size());
+        if (!work.empty()) SecureZeroMemory(work.data(), work.size());
+        raw.clear();
+        work.clear();
+    }
+
+    ~DxgiCapture() { clear(); }
+
+    static bool disabled_by_env() {
+        wchar_t v[2]{};
+        return GetEnvironmentVariableW(L"WPIN_DISPLAY_NO_DXGI", v, 2) == 1 && v[0] == L'1';
+    }
+
+    bool init(HMONITOR mon, const RECT& display) {
+        clear();
+        if (failed_permanently || disabled_by_env() || !mon) return false;
+        Microsoft::WRL::ComPtr<IDXGIFactory1> fac;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) { failed_permanently = true; return false; }
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> found_adapter;
+        Microsoft::WRL::ComPtr<IDXGIOutput> found_output;
+        for (UINT ai = 0; !found_output; ++ai) {
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
+            if (FAILED(fac->EnumAdapters1(ai, &ad))) break;
+            for (UINT oi = 0; ; ++oi) {
+                Microsoft::WRL::ComPtr<IDXGIOutput> out;
+                if (FAILED(ad->EnumOutputs(oi, &out))) break;
+                DXGI_OUTPUT_DESC od{};
+                if (SUCCEEDED(out->GetDesc(&od)) && od.AttachedToDesktop &&
+                    od.Monitor == mon && EqualRect(&od.DesktopCoordinates, &display)) {
+                    found_adapter = ad;
+                    found_output = out;
+                    break;
+                }
+            }
+        }
+        if (!found_adapter || !found_output) return false;
+        Microsoft::WRL::ComPtr<IDXGIOutput1> out1;
+        if (FAILED(found_output.As(&out1))) return false;
+        D3D_FEATURE_LEVEL fl{};
+        if (FAILED(D3D11CreateDevice(found_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0,
+                                     nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx))) {
+            return false;
+        }
+        if (FAILED(out1->DuplicateOutput(dev.Get(), &dup))) {
+            clear();
+            return false;
+        }
+        DXGI_OUTDUPL_DESC dd{};
+        dup->GetDesc(&dd);
+        const int w = display.right - display.left;
+        const int h = display.bottom - display.top;
+        if (dd.Rotation != DXGI_MODE_ROTATION_IDENTITY ||
+            static_cast<int>(dd.ModeDesc.Width) != w || static_cast<int>(dd.ModeDesc.Height) != h) {
+            clear();
+            return false;
+        }
+        bound_monitor = mon;
+        bound_rect = display;
+        width = w;
+        height = h;
+        return true;
+    }
+
+    bool copy(HMONITOR mon, const RECT& display, double& captured_s, uint8_t*& out_pixels) {
+        out_pixels = nullptr;
+        if (disabled_by_env()) return false;
+        const int w = display.right - display.left;
+        const int h = display.bottom - display.top;
+        if (w <= 0 || h <= 0) return false;
+        if (!dup || bound_monitor != mon || !EqualRect(&bound_rect, &display)) {
+            if (!init(mon, display)) return false;
+        }
+        DXGI_OUTDUPL_FRAME_INFO fi{};
+        Microsoft::WRL::ComPtr<IDXGIResource> res;
+        captured_s = capture_detail::seconds(capture_detail::Clock::now());
+        HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            if (has_frame && raw.size() == static_cast<size_t>(w) * h * 4) {
+                out_pixels = raw.data();
+                return true;
+            }
+            captured_s = capture_detail::seconds(capture_detail::Clock::now());
+            hr = dup->AcquireNextFrame(16, &fi, &res);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+        }
+        if (FAILED(hr)) {
+            clear();
+            return false;
+        }
+        struct FrameGuard {
+            IDXGIOutputDuplication* d;
+            ~FrameGuard() { if (d) d->ReleaseFrame(); }
+        } guard{dup.Get()};
+        if (fi.LastPresentTime.QuadPart == 0 && !has_frame) return false;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        if (FAILED(res.As(&tex))) { clear(); return false; }
+        D3D11_TEXTURE2D_DESC td{};
+        tex->GetDesc(&td);
+        if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+            static_cast<int>(td.Width) != w || static_cast<int>(td.Height) != h) {
+            clear();
+            return false;
+        }
+        if (!staging) {
+            D3D11_TEXTURE2D_DESC sd = td;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            sd.MiscFlags = 0;
+            if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) {
+                clear();
+                return false;
+            }
+        }
+        ctx->CopyResource(staging.Get(), tex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            clear();
+            return false;
+        }
+        const size_t row_bytes = static_cast<size_t>(w) * 4;
+        const size_t total_bytes = row_bytes * h;
+        raw.resize(total_bytes);
+        if (mapped.RowPitch == row_bytes) {
+            std::memcpy(raw.data(), mapped.pData, total_bytes);
+        } else {
+            const auto* src = static_cast<const uint8_t*>(mapped.pData);
+            auto* dst = raw.data();
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
+                            src + static_cast<size_t>(y) * mapped.RowPitch, row_bytes);
+            }
+        }
+        ctx->Unmap(staging.Get(), 0);
+        has_frame = true;
+        out_pixels = raw.data();
+        return true;
+    }
+};
 
 struct SingleDisplayCapturer::Impl {
     HMONITOR target = nullptr;
     Monitor bound;
     Desktop desktop;
     Bitmap bitmap;
+    DxgiCapture dxgi;
     capture_detail::ImageHistory history;
     DisplayScale scale;
     std::vector<uint8_t> scaled_bgra;
@@ -427,6 +681,8 @@ bool SingleDisplayCapturer::set_target(HMONITOR monitor) {
     impl_->target = monitor;
     impl_->bound = std::move(current);
     impl_->desktop = desktop;
+    impl_->dxgi.failed_permanently = false;
+    uia_guard::set_multi_window_mode(true);
     return true;
 }
 
@@ -488,6 +744,7 @@ void SingleDisplayCapturer::set_decorative_overlays(const std::vector<HWND>& hwn
 }
 
 void SingleDisplayCapturer::release_capture_resources() {
+    impl_->dxgi.clear();
     impl_->bitmap.clear();
     impl_->history.clear();
 }
@@ -546,11 +803,14 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
     // Retry strictly transient window/mask churn (e.g. Chrome launching or updating
     // tabs/tooltips) without weakening any pre/post privacy or Z-order verification.
     bool input_order_confirmed = false;
+    bool used_dxgi = false;
+    uint8_t* captured_pixels = nullptr;
     double captured_s = 0.0;
     std::chrono::steady_clock::time_point pixels_started{};
     std::chrono::steady_clock::time_point pixels_finished{};
     const char* race_reason = nullptr;
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    uia_guard::set_multi_window_mode(true);
+    for (int attempt = 0; attempt < 8; ++attempt) {
         race_reason = nullptr;
         record_stage("snapshot_overlays");
         std::vector<HWND> overlays;
@@ -575,7 +835,12 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
             record_stage("capture_pixels");
             pixels_started = capture_detail::Clock::now();
             captured_s = 0.0;
-            if (!impl_->bitmap.copy(display, captured_s)) return hold("display_capture_failed");
+            captured_pixels = nullptr;
+            used_dxgi = impl_->dxgi.copy(impl_->target, display, captured_s, captured_pixels);
+            if (!used_dxgi) {
+                if (!impl_->bitmap.copy(display, captured_s)) return hold("display_capture_failed");
+                captured_pixels = impl_->bitmap.pixels;
+            }
             pixels_finished = capture_detail::Clock::now();
             record_stage("recheck_after_pixels");
             if (!collect(display, observed, overlays)) return hold("display_post_capture_window_enumeration_failed");
@@ -604,9 +869,10 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
                 }
             }
         }
-        if (race_reason && is_transient_display_race(race_reason) && attempt < 5) {
+        if (race_reason && is_transient_display_race(race_reason) && attempt < 7) {
+            static constexpr DWORD kBackoffMs[] = {6, 8, 10, 12, 16, 16, 16};
             record_stage("retry_window_change");
-            Sleep(16);
+            Sleep(kBackoffMs[attempt]);
             continue;
         }
         return hold(race_reason ? race_reason : "display_window_validation_failed");
@@ -627,24 +893,34 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
         out.width = std::max(16, static_cast<int>(width * factor / 2) * 2);
         out.height = std::max(16, static_cast<int>(height * factor / 2) * 2);
     }
+    uint8_t* final_pixels = captured_pixels;
+    if (used_dxgi && !masks.empty()) {
+        // Keep dxgi.raw pristine for unchanged-frame reuse while masking a working copy.
+        impl_->dxgi.work.assign(captured_pixels, captured_pixels + static_cast<size_t>(width) * height * 4);
+        final_pixels = impl_->dxgi.work.data();
+    }
     for (auto mask : masks) {
         OffsetRect(&mask, -display.left, -display.top);
-        mask_pixels(impl_->bitmap.pixels, width, mask);
+        mask_pixels(final_pixels, width, mask);
         const auto left = mask.left * out.width / width, top = mask.top * out.height / height;
         const auto right = (mask.right * out.width + width - 1) / width;
         const auto bottom = (mask.bottom * out.height + height - 1) / height;
         out.password_masks.push_back({static_cast<int>(left), static_cast<int>(top),
                                       static_cast<int>(right - left), static_cast<int>(bottom - top)});
     }
-    uint8_t* final_pixels = impl_->bitmap.pixels;
     const bool scaled = out.width != width || out.height != height;
     if (scaled) {
-        impl_->scale.nearest(final_pixels, width, height, impl_->scaled_bgra, out.width, out.height);
+        impl_->scale.resample(final_pixels, width, height, impl_->scaled_bgra, out.width, out.height);
         final_pixels = impl_->scaled_bgra.data();
         for (const auto& mask : out.password_masks)
             mask_pixels(final_pixels, out.width, {mask.x, mask.y, mask.x + mask.w, mask.y + mask.h});
     } else {
-        for (size_t i = 3; i < impl_->bitmap.bytes; i += 4) final_pixels[i] = 255;
+        if (used_dxgi && final_pixels == impl_->dxgi.raw.data()) {
+            impl_->dxgi.work.assign(captured_pixels, captured_pixels + static_cast<size_t>(width) * height * 4);
+            final_pixels = impl_->dxgi.work.data();
+        }
+        const size_t total_bytes = static_cast<size_t>(width) * height * 4;
+        for (size_t i = 3; i < total_bytes; i += 4) final_pixels[i] = 255;
     }
     if (input_order_confirmed) {
         for (const auto* window : observed_order) if (!window->owned) out.visible_windows.push_back(window->identity);
@@ -652,7 +928,7 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
     out.password_masked = !out.password_masks.empty();
     out.dpi_scale = impl_->bound.dpi_x / 96.0;
     out.captured_s = captured_s;
-    out.capture_backend = "Display-GDI";
+    out.capture_backend = used_dxgi ? "Display-DXGI" : "Display-GDI";
     record_stage("prepare_frame");
     impl_->history.prepare(out, final_pixels, encode_jpeg, impl_->jpeg_quality);
     if (encode_jpeg && out.jpeg.empty()) return hold("display_jpeg_failed");

@@ -270,7 +270,7 @@ public:
     bool begin_scan(HWND hwnd, DWORD pid, EpochSnapshot& result) {
         std::lock_guard lock(state_mu_);
         const auto target = identify_target(hwnd);
-        bind_target_locked(target);
+        if (!multi_window_mode_) bind_target_locked(target);
         // WinEvent mutations are tracked per top-level root. A child HWND or a
         // window whose identity changed since enumeration cannot use this cache.
         if (target.hwnd != hwnd || target.pid != pid || GetAncestor(hwnd, GA_ROOT) != hwnd) return false;
@@ -278,8 +278,22 @@ public:
         return true;
     }
 
+    void set_multi_window_mode(bool enabled) {
+        std::lock_guard lock(state_mu_);
+        if (multi_window_mode_ == enabled) return;
+        multi_window_mode_ = enabled;
+        // Strict transition barrier so events ignored under one mode can never
+        // be reused by baselines captured under the other mode.
+        ++destroy_epoch_;
+        bound_target_ = {};
+    }
+
     void set_target(HWND hwnd) {
         std::lock_guard lock(state_mu_);
+        if (multi_window_mode_) {
+            multi_window_mode_ = false;
+            ++destroy_epoch_;
+        }
         bind_target_locked(identify_target(hwnd));
     }
 
@@ -363,8 +377,8 @@ private:
                                                 source.hwnd && source.pid != 0 && source.tid != 0 &&
                                                 root && root_identity.hwnd &&
                                                 event_tid != 0 && source.tid == event_tid;
-            const bool attributed_caret = scoped_caret_ && live_target_and_source;
-            const bool attributed_foreign_top = skip_foreign_hwnd_ && live_target_and_source &&
+            const bool attributed_caret = !multi_window_mode_ && scoped_caret_ && live_target_and_source;
+            const bool attributed_foreign_top = !multi_window_mode_ && skip_foreign_hwnd_ && live_target_and_source &&
                                                 hwnd != bound_target_.hwnd &&
                                                 root == hwnd && root_identity == source &&
                                                 source.pid != bound_target_.pid &&
@@ -433,6 +447,7 @@ private:
     mutable std::mutex state_mu_;
     const bool scoped_caret_ = scoped_caret_enabled();
     const bool skip_foreign_hwnd_ = !strict_destroy_enabled();
+    bool multi_window_mode_ = false;
     RootEpochs root_epochs_;
     std::unordered_set<HWND> cached_roots_;
     uint64_t destroy_epoch_ = 0;
@@ -789,6 +804,10 @@ void invalidate_window(HWND hwnd) {
     std::lock_guard lock(g_cache_mu);
     g_cache.erase(hwnd);
     WinEventMonitor::instance().erase_cached_root(hwnd);
+}
+
+void set_multi_window_mode(bool enabled) {
+    WinEventMonitor::instance().set_multi_window_mode(enabled);
 }
 
 uint64_t current_mutation_epoch(HWND hwnd) {

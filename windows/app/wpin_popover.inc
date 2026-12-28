@@ -16,7 +16,7 @@ PopoverMessage popover_message(const AppState& s, const SessionSnapshot& snap) {
 
 int popover_height(const AppState& s, const SessionSnapshot& snap) {
     if (!s.popover_details) return kPopoverShort;
-    int height = 337;
+    int height = 237;
     if (!popover_message(s, snap).text.empty()) height += 70;
     if (!s.current_task.empty()) height += 56;
     if (!s.history.empty()) height += 98;
@@ -25,6 +25,16 @@ int popover_height(const AppState& s, const SessionSnapshot& snap) {
 
 COLORREF native_color(Color c) {
     return RGB(std::lround(c.r * 255), std::lround(c.g * 255), std::lround(c.b * 255));
+}
+
+COLORREF native_surface_color(Color fg, Color bg) {
+    const float a = std::clamp(fg.a, 0.0f, 1.0f);
+    const float r = fg.r * a + bg.r * (1.0f - a);
+    const float g = fg.g * a + bg.g * (1.0f - a);
+    const float b = fg.b * a + bg.b * (1.0f - a);
+    return RGB(std::lround(std::clamp(r, 0.0f, 1.0f) * 255.0f),
+               std::lround(std::clamp(g, 0.0f, 1.0f) * 255.0f),
+               std::lround(std::clamp(b, 0.0f, 1.0f) * 255.0f));
 }
 
 bool has_text(std::string_view text) {
@@ -122,8 +132,9 @@ void build_popover(AppState& s, CommandList& cl, const SessionSnapshot& snap, fl
 
     const Rect composer_card{14, 56, 332, 49};
     const bool comp_focused = s.composer_edit && GetFocus() == s.composer_edit;
+    const Color composer_fill = p.dark ? Color::hex(0x1E293D, 0.96f) : Color::hex(0xF5F9FF, 0.96f);
     cl.shadow(composer_card, 16, 6.0f, p.shadow, 2.0f);
-    cl.rect(composer_card, 16, p.cardFill, comp_focused ? 1.5f : 1.0f,
+    cl.rect(composer_card, 16, composer_fill, comp_focused ? 1.5f : 1.0f,
             comp_focused ? p.accentPrimary : p.cardBorder);
     if (snap.paused) {
         panel_button(cl, s, hits, s.popover_hover, p, {21, 64, 318, 32},
@@ -157,32 +168,11 @@ void build_popover(AppState& s, CommandList& cl, const SessionSnapshot& snap, fl
     }
 
     if (!s.popover_details) return;
-    cl.shadow({14, 116, 332, 92}, 14, 6.0f, p.shadow, 2.0f);
-    cl.rect({14, 116, 332, 92}, 14, p.cardFill, 1, p.cardBorder);
-    const char* values[] = {"dry-run", "auto", "background", "drive", "guide"};
-    const char* zh[] = {"模拟", "自动", "后台", "前台", "引导"};
-    const char* en[] = {"Test", "Auto", "Back", "Drive", "Guide"};
-    for (int i = 0; i < 5; ++i) {
-        panel_button(cl, s, hits, s.popover_hover, p, {22.0f + i * 64, 124, 60, 28},
-                     tr(L, zh[i], en[i]), s.display_scope ? 0 : 210 + i,
-                     s.display_scope ? i == 3 : s.mode == values[i]);
-    }
-    if (s.display_scope) {
-        cl.text({26, 153, 200, 12}, tr(L, "整屏共享固定前台模式", "Display uses Drive mode"),
-                9.5f, p.warning, 500, 0);
-    }
-    cl.text({26, s.display_scope ? 166.0f : 160.0f, 188, s.display_scope ? 28.0f : 34.0f},
-            snap.connected ? snap.target_app : tr(L, "选择共享范围 ›", "Choose sharing scope ›"),
-            12.5f, p.accentPrimary, 650);
-    hits.push_back({{21, 157, 196, 37}, 106});
-    panel_button(cl, s, hits, s.popover_hover, p, {228, 162, 104, 28},
-                 tr(L, "紧急停止", "Stop (Esc×2)"), snap.connected ? 203 : 0);
-
     const bool live_card_glow = (snap.live_active || snap.visual_ready) && s.anim.enabled;
     const float card_pulse = live_card_glow ? (0.5f + 0.5f * std::sin(s.anim.pulse_phase)) : 0.0f;
-    cl.shadow({14, 216, 332, 111}, 14, 6.0f + card_pulse * 3.0f,
+    cl.shadow({14, 116, 332, 111}, 14, 6.0f + card_pulse * 3.0f,
               live_card_glow ? Color::rgba(p.success.r, p.success.g, p.success.b, 0.16f + card_pulse * 0.12f) : p.shadow, 2.0f);
-    cl.rect({14, 216, 332, 111}, 14, p.cardFill, live_card_glow ? 1.25f : 1.0f,
+    cl.rect({14, 116, 332, 111}, 14, p.cardFill, live_card_glow ? 1.25f : 1.0f,
             live_card_glow ? wpin::app::color_lerp(p.cardBorder, p.success, 0.35f + 0.35f * card_pulse) : p.cardBorder);
     const auto& live_model = kLiveModels[s.live_model_idx];
     const auto* live_status = snap.live_active ? tr(L, "已连接", "Connected")
@@ -191,32 +181,33 @@ void build_popover(AppState& s, CommandList& cl, const SessionSnapshot& snap, fl
                             : s.active_display ? tr(L, "仅限单窗口", "Window sharing only")
                                                : tr(L, "已关闭", "Off");
     const std::string live_detail = std::string(live_model.name) + " · " + live_status;
-    cl.text({26, 219, 230, 19}, tr(L, "实时协作", "Live collaboration"), 13, p.textPrimary, 650);
-    cl.text({26, 238, 225, 15}, live_detail, 11.5f, snap.live_active ? p.success : p.textSecondary, 500);
-    panel_button(cl, s, hits, s.popover_hover, p, {252, 224, 82, 25},
+    cl.text({26, 119, 230, 19}, tr(L, "实时协作", "Live collaboration"), 13, p.textPrimary, 650);
+    cl.text({26, 138, 225, 15}, live_detail, 11.5f, snap.live_active ? p.success : p.textSecondary, 500);
+    panel_button(cl, s, hits, s.popover_hover, p, {252, 124, 82, 25},
                  live_busy ? tr(L, "停止", "Stop") : tr(L, "开启", "Start"),
                  kToggleLive, live_busy);
-    cl.text({26, 255, 230, 19}, tr(L, "实时视觉控制", "Realtime visual control"), 13, p.textPrimary, 650);
-    std::string visual_status = snap.visual_enabled ? (snap.visual_ready ? tr(L, "后台就绪", "Ready in background")
-                                          : tr(L, "等待新画面", "Waiting for a fresh frame"))
-                               : s.active_display ? tr(L, "仅限单窗口", "Window sharing only")
-                               : s.mode != "background" ? tr(L, "仅限后台模式", "Background mode only")
-                               : tr(L, "已关闭", "Off");
+    cl.text({26, 155, 230, 19}, tr(L, "实时视觉控制", "Realtime visual control"), 13, p.textPrimary, 650);
+    std::string visual_status = snap.visual_enabled
+        ? (snap.visual_ready
+               ? (s.active_display ? tr(L, "前台/整屏就绪", "Ready on display")
+                                   : tr(L, "自动/实时就绪", "Ready (Auto)"))
+               : tr(L, "等待新画面", "Waiting for a fresh frame"))
+        : (!snap.connected ? tr(L, "连接后可开启", "Connect to enable") : tr(L, "已关闭 · 前后台自动", "Off · Auto"));
     if (snap.visual_ready && snap.visual_verified_frames)
-        visual_status += tr(L, " · 已验证 ", " · Verified frames ") + std::to_string(snap.visual_verified_frames);
-    cl.text({26, 274, 225, 15}, visual_status, 11.5f, snap.visual_ready ? p.success : p.textSecondary, 500);
-    panel_button(cl, s, hits, s.popover_hover, p, {252, 259, 82, 25},
+        visual_status += tr(L, " · 已验证 ", " · Verified ") + std::to_string(snap.visual_verified_frames);
+    cl.text({26, 174, 225, 15}, visual_status, 11.5f, snap.visual_ready ? p.success : p.textSecondary, 500);
+    panel_button(cl, s, hits, s.popover_hover, p, {252, 159, 82, 25},
                  snap.visual_enabled ? tr(L, "关闭", "Turn off") : tr(L, "开启", "Enable"),
                  kToggleVisual, snap.visual_enabled);
     const auto mic_label = s.live_mic_label.empty() ? std::string(tr(L, "选择麦克风 ▾", "Choose microphone ▾"))
                                                   : s.live_mic_label + " ▾";
-    panel_button(cl, s, hits, s.popover_hover, p, {25, 294, 170, 25}, mic_label, live_busy ? 0 : kChooseLiveMic);
-    panel_button(cl, s, hits, s.popover_hover, p, {202, 294, 132, 25},
+    panel_button(cl, s, hits, s.popover_hover, p, {25, 194, 170, 25}, mic_label, live_busy ? 0 : kChooseLiveMic);
+    panel_button(cl, s, hits, s.popover_hover, p, {202, 194, 132, 25},
                  s.live_playback ? tr(L, "语音答复：开", "Voice playback on")
                                  : tr(L, "语音答复：关", "Voice playback off"),
                  live_busy ? 0 : kToggleLivePlayback, s.live_playback);
 
-    float y = 337;
+    float y = 237;
     if (const auto message = popover_message(s, snap); !message.text.empty()) {
         cl.rect({14, y, 332, 62}, 17, p.cardFill, 1, p.cardBorder);
         const char* title = message.notice ? tr(L, "状态提示", "Status")

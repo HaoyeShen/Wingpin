@@ -1013,7 +1013,10 @@ void SingleWindowCapturer::set_target(HWND hwnd, bool low_latency_window) {
     impl_->target = hwnd;
     impl_->low_latency_window = low_latency_window;
     impl_->target_pid = 0;
-    if (hwnd) GetWindowThreadProcessId(hwnd, &impl_->target_pid);
+    if (hwnd) {
+        GetWindowThreadProcessId(hwnd, &impl_->target_pid);
+        uia_guard::set_multi_window_mode(false);
+    }
     impl_->history.clear();
 }
 

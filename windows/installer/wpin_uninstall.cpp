@@ -8,6 +8,7 @@ int main() { return 0; }
 #define WINVER 0x0603
 #endif
 #include <windows.h>
+#include "wpin_installer_dialog.hpp"
 #include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
@@ -213,18 +214,18 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const fs::path root = self_exe.parent_path();
 
     if (!silent) {
-        const int r = MessageBoxW(nullptr,
+        const int r = wpin_inst_ui::show_dialog(nullptr, L"Wingpin",
             T(L"确定要卸载 Wingpin 吗？\n\n默认会保留你的配置和已保存的 API 密钥。",
               L"Uninstall Wingpin?\n\nYour preferences and saved API keys will be kept."),
-            L"Wingpin", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+            true, false, is_zh());
         if (r != IDYES) {
             CoUninitialize();
             return 0;
         }
-        const int d = MessageBoxW(nullptr,
+        const int d = wpin_inst_ui::show_dialog(nullptr, L"Wingpin",
             T(L"是否同时删除用户配置和任务记录？（选择“否”将保留配置。）",
               L"Also delete user preferences and task history? (Choose No to keep them.)"),
-            L"Wingpin", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            true, true, is_zh());
         remove_data = (d == IDYES);
     }
 
@@ -267,7 +268,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     schedule_self_delete(self_exe, root, remaining_dirs);
     if (!silent) {
-        MessageBoxW(nullptr, T(L"Wingpin 已卸载。", L"Wingpin has been uninstalled."), L"Wingpin", MB_OK | MB_ICONINFORMATION);
+        wpin_inst_ui::show_dialog(nullptr, L"Wingpin", T(L"Wingpin 已卸载。", L"Wingpin has been uninstalled."), false, false, is_zh());
     }
     CoUninitialize();
     return 0;

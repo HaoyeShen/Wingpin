@@ -292,7 +292,9 @@ private:
                                                                     std::chrono::steady_clock::time_point::max(),
                                                                 double captured_after = -1,
                                                                 std::optional<uint64_t> after_seq = std::nullopt,
-                                                                PlannedFrame* plan = nullptr);
+                                                                PlannedFrame* plan = nullptr,
+                                                                bool prefer_changed = false,
+                                                                bool after_app_launch = false);
 
     int64_t start_task_on_session(const std::shared_ptr<Session>& s,
                                   const std::string& text,
@@ -303,7 +305,9 @@ private:
                                   int max_seconds = 0,
                                   int max_consecutive_refusals = 0,
                                   bool local_input = false,
-                                  const std::string& reply_to = {});
+                                  const std::string& reply_to = {},
+                                  std::optional<uint64_t> min_first_seq = std::nullopt,
+                                  double min_first_captured = -1);
 
     void stop_active_tasks(const std::shared_ptr<Session>& s, const std::string& state = "stopped");
     void emit_task_updated(const std::shared_ptr<Session>& s, const ecu::json::Value& task,

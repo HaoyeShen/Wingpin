@@ -86,11 +86,13 @@ private:
     };
 
     bool current_target() const;
+    HWND resolve_bg_keyboard_target() const;
     bool prepare_drive(bool activate, std::string& reason) const;
     InputReceipt check_drive(bool keyboard, const POINT* hit = nullptr) const;
     static bool release_keys(HeldKeys& held);
 
     HWND target_ = nullptr;
+    HWND last_clicked_child_ = nullptr;
     DWORD target_pid_ = 0;
     HMONITOR display_scope_ = nullptr;
     RECT display_bounds_{};

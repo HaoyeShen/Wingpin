@@ -1394,7 +1394,14 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
                 auto words = speech::clean(tv->as_string());
                 accept_speech(s, {words, {}, speech::is_stop(words)});
             } else {
-                start_task_on_session(s, tv->as_string(), prov_ov, "", is_replay ? "model" : "user", 0, 0, 0, true);
+                std::optional<uint64_t> min_seq;
+                double min_captured = -1;
+                if (const auto* fseq = data->get("fresh_frame_after_seq"); fseq && fseq->is_int() && fseq->as_int() >= 0)
+                    min_seq = static_cast<uint64_t>(fseq->as_int());
+                if (const auto* fts = data->get("fresh_frame_after"); fts && fts->is_number() && fts->as_double() >= 0)
+                    min_captured = fts->as_double();
+                start_task_on_session(s, tv->as_string(), prov_ov, "", is_replay ? "model" : "user",
+                                      0, 0, 0, true, {}, min_seq, min_captured);
             }
         }
     } else if (type == "task.activate" && data && data->is_object()) {
@@ -1521,7 +1528,9 @@ void Hub::end_audio(const std::shared_ptr<Session>& s) {
 
 void Hub::handle_video_control(const std::shared_ptr<Session>& s, std::string_view type,
                                const ecu::json::Value& data) {
-    if (!s->owner || s->capture_mode != "app" || s->target_app.empty()) return;
+    const bool ok_scope = (s->capture_mode == "app" && !s->target_app.empty()) ||
+                          (cfg_.display_allowed && s->capture_mode == "screen");
+    if (!s->owner || !ok_scope) return;
     const auto* epoch = data.get("session_epoch");
     if (!epoch || !epoch->is_string() || epoch->as_string().empty() || epoch->as_string().size() > 64) return;
     const auto* action = data.get("id");
@@ -1548,11 +1557,14 @@ void Hub::handle_video_control(const std::shared_ptr<Session>& s, std::string_vi
         {
             std::lock_guard transition(s->transition_mu);
             std::lock_guard lock(s->state_mu);
+            const bool mode_ok =
+                (s->configured_mode == "background" && s->allows_input_locked("background")) ||
+                (s->configured_mode == "drive" && s->allows_input_locked("drive")) ||
+                s->automatic_input;
             if (!s->privacy_blocked_locked() && !s->video_control && !s->action_busy &&
-                s->configured_mode == "background" && s->allows_input_locked("background") &&
-                s->reported_held.empty()
+                mode_ok && s->reported_held.empty()
 #ifdef _WIN32
-                && !s->automatic_input && s->video_epochs.size() < 4096 &&
+                && s->video_epochs.size() < 4096 &&
                 s->video_epochs.insert(epoch->as_string()).second
 #endif
             ) {
@@ -1581,7 +1593,8 @@ void Hub::handle_video_control(const std::shared_ptr<Session>& s, std::string_vi
         const auto parsed = ecu::commands::parse_line(wire.as_string());
         const auto* command = parsed ? std::get_if<ecu::commands::ParsedCommand>(&*parsed) : nullptr;
         if (!command || (command->verb != "move" && command->verb != "click" && command->verb != "double" &&
-                         command->verb != "scroll" && command->verb != "drag" && command->verb != "press")) {
+                         command->verb != "scroll" && command->verb != "drag" && command->verb != "press" &&
+                         command->verb != "type")) {
             result(false, "invalid_action");
             return;
         }
@@ -1598,6 +1611,7 @@ void Hub::handle_video_control(const std::shared_ptr<Session>& s, std::string_vi
     const auto expected = static_cast<uint64_t>(seq->as_int());
     std::shared_ptr<Session::VideoControl> stream;
     int64_t hold = 0;
+    std::string route = "background";
     std::string rejection;
     {
         std::lock_guard lock(s->state_mu);
@@ -1611,17 +1625,22 @@ void Hub::handle_video_control(const std::shared_ptr<Session>& s, std::string_vi
             stream->last_action = id;
             if (stream->busy) rejection = "busy";
             else if (!s->video_frame_compatible_locked(expected)) rejection = "stale_frame";
-            else { stream->busy = true; hold = s->hold_generation; }
+            else {
+                stream->busy = true;
+                hold = s->hold_generation;
+                route = (s->capture_mode == "screen" || s->configured_mode == "drive" || s->automatic_input)
+                    ? "drive" : "background";
+            }
         }
     }
     if (!rejection.empty()) { result(false, rejection); return; }
-    launch([this, s, stream, result, expected, hold, lines = std::move(lines), timeline = std::move(timeline)] {
+    launch([this, s, stream, result, expected, hold, route, lines = std::move(lines), timeline = std::move(timeline)] {
         bool keep = false;
         std::string error;
         const auto order = timeline.is_null() ? nullptr : &timeline;
         const auto response = dispatch_lines(s, lines, expected, "", order, 60, 0, 60,
                                              "执行已授权的实时操作", "video", "", false, keep, false, error,
-                                             &stream->cancelled, hold, "background", true, stream->epoch);
+                                             &stream->cancelled, hold, route, true, stream->epoch);
         bool all_ok = false;
         if (const auto* replies = response.get("value"); replies && replies->is_array() && replies->as_array().size() == lines.size()) {
             all_ok = std::all_of(replies->as_array().begin(), replies->as_array().end(), [](const auto& reply) {
@@ -2659,7 +2678,8 @@ void Hub::stop_active_tasks(const std::shared_ptr<Session>& s, const std::string
 std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
     const std::shared_ptr<Session>& s, bool wait_for_frame, std::string& err_out,
     const std::atomic_bool* cancelled, std::chrono::steady_clock::time_point deadline,
-    double captured_after, std::optional<uint64_t> after_seq, PlannedFrame* plan) {
+    double captured_after, std::optional<uint64_t> after_seq, PlannedFrame* plan, bool prefer_changed,
+    bool after_app_launch) {
     using namespace std::chrono;
     if (!s || !s->alive.load()) {
         err_out = "会话未连接";
@@ -2684,19 +2704,29 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
                (!after_seq || f.seq > *after_seq) && f.captured_after(captured_after);
     };
     if (wait_for_frame && !ready() && !s->privacy_blocked_locked()) {
-        s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(1200)), [&] {
+        const auto pre_refresh_ms = (after_seq || captured_after >= 0) ? milliseconds(15) : milliseconds(120);
+        s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + pre_refresh_ms), [&] {
             return ready() || s->privacy_blocked_locked() || stopped();
         });
         if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
             lock.unlock();
             s->send_envelope("media.frame.refresh", json::Value::object());
             lock.lock();
+            const auto post_refresh_ms = milliseconds(after_app_launch ? 6000 : 2300);
             if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
-                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(2300)), [&] {
+                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + post_refresh_ms), [&] {
                     return ready() || s->privacy_blocked_locked() || stopped();
                 });
             }
         }
+    }
+    if (wait_for_frame && prefer_changed && ready() && s->ring.back().changed_rect.empty() &&
+        !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
+        const auto grace = s->capture_mode == "screen" ? milliseconds(120) : milliseconds(60);
+        const auto grace_end = std::min(deadline, steady_clock::now() + grace);
+        s->state_cv.wait_until(lock, grace_end, [&] {
+            return (ready() && !s->ring.back().changed_rect.empty()) || s->privacy_blocked_locked() || stopped();
+        });
     }
     if (!wait_for_frame && !s->privacy_blocked_locked() && !s->ring.empty() &&
         (s->ring.back().width == 0 || s->ring.back().height == 0)) {
@@ -2757,7 +2787,9 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                                    int max_seconds,
                                    int max_consecutive_refusals,
                                    bool local_input,
-                                   const std::string& reply_to) {
+                                   const std::string& reply_to,
+                                   std::optional<uint64_t> min_first_seq,
+                                   double min_first_captured) {
     std::string eff_provider = provider_override.empty() ? cfg_.provider : provider_override;
     std::lock_guard transition(s->transition_mu);
     if (!s->alive.load()) return 0;
@@ -2810,7 +2842,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
     if (reject_external) return tid;
 
     launch([this, s, tid, text, eff_provider, mode_snap, max_turns, max_seconds, max_consecutive_refusals,
-            token, local_input, reply_frame, dialogue = std::move(dialogue)]() mutable {
+            token, local_input, reply_frame, min_first_seq, min_first_captured, dialogue = std::move(dialogue)]() mutable {
         ecu::planner::TaskRequest treq;
         treq.task_id = tid;
         treq.text = text;
@@ -2834,11 +2866,19 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             : std::chrono::steady_clock::time_point::max();
         int64_t planned_generation = -1;
         PlannedFrame plan;
-        std::optional<uint64_t> after_seq = reply_frame;
-        double captured_after = -1;
+        std::optional<uint64_t> after_seq = reply_frame ? reply_frame : min_first_seq;
+        double captured_after = reply_frame ? -1.0 : min_first_captured;
+        bool prefer_changed = false;
+        bool after_app_launch = false;
+        bool skip_next_feedback = false;
         auto ax_retry_after = std::chrono::steady_clock::time_point::min();
-        host.observe = [this, s, token, deadline, &planned_generation, &plan, &after_seq, &captured_after](std::string& err_out) {
-            auto frame = observe_snapshot(s, true, err_out, token.get(), deadline, captured_after, after_seq, &plan);
+        host.set_next_feedback_skip = [&skip_next_feedback](bool skip) { skip_next_feedback = skip; };
+        host.observe = [this, s, token, deadline, &planned_generation, &plan, &after_seq, &captured_after, &prefer_changed, &after_app_launch](std::string& err_out) {
+            const bool want_change = prefer_changed;
+            const bool launched = after_app_launch;
+            prefer_changed = false;
+            after_app_launch = false;
+            auto frame = observe_snapshot(s, true, err_out, token.get(), deadline, captured_after, after_seq, &plan, want_change, launched);
             if (!frame) return frame;
             planned_generation = frame->hold_generation;
             std::lock_guard lock(s->state_mu);
@@ -2912,7 +2952,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             std::lock_guard lock(s->state_mu);
             return !s->privacy_blocked_locked() && s->hold_generation == planned_generation;
         };
-        host.execute_line = [this, s, token, &planned_generation, &plan, &after_seq, &captured_after, automatic = mode_snap == "auto", guide = mode_snap == "guide"]
+        host.execute_line = [this, s, token, &planned_generation, &plan, &after_seq, &captured_after, &prefer_changed, &after_app_launch, &skip_next_feedback, automatic = mode_snap == "auto", guide = mode_snap == "guide"]
             (const std::string& line, const std::string& route, const std::string& expected_table,
              const planner::BrowserGuard* browser_guard) -> planner::ActionReply {
             using State = planner::ActionReply::State;
@@ -2929,8 +2969,9 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             std::string e_out;
             std::vector<std::string> one = {line};
             // Both automatic and fixed input need a post-action capture.
-            // A timed hold/release sequence must not stall in the middle.
-            const bool feedback = !line.starts_with("hold ") && !line.starts_with("release ") &&
+            // A timed hold/release sequence or non-final macro step must not stall in the middle.
+            const bool skip_fb = std::exchange(skip_next_feedback, false);
+            const bool feedback = !skip_fb && !line.starts_with("hold ") && !line.starts_with("release ") &&
                                   !line.starts_with("wait ") && route != "dry-run" && route != "guide";
             std::optional<planner::BrowserGuard> fenced_guard;
             if (browser_guard) {
@@ -2940,8 +2981,13 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 fenced_guard->captured_after = captured_after;
                 browser_guard = &*fenced_guard;
             }
+            const bool screen_scope = [&] {
+                std::lock_guard<std::mutex> lock(s->state_mu);
+                return s->capture_mode == "screen";
+            }();
+            const int feedback_budget_ms = feedback ? (screen_scope ? 450 : 120) : 0;
             auto res = dispatch_lines(s, one, std::nullopt, needs_table ? expected_table : "", nullptr, 60,
-                                      feedback ? 140 : 0, 0, browser_guard
+                                      feedback_budget_ms, 0, browser_guard
                                           ? (browser_guard->kind == planner::BrowserGuard::Kind::fill ? "填写网址" : "按下回车")
                                           : line, "builtin",
                                       "", false, k_open, true, e_out, token.get(), planned_generation, route,
@@ -3022,6 +3068,11 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             std::optional<bool> changed;
             if (value->get("fresh_frame") && value->get("fresh_frame")->as_bool() && value->get("changed"))
                 changed = value->get("changed")->as_bool();
+            if (feedback) prefer_changed = !changed.has_value() || !*changed;
+            if (parsed && std::holds_alternative<ecu::commands::ParsedCommand>(*parsed) &&
+                std::get<ecu::commands::ParsedCommand>(*parsed).verb == "open") {
+                after_app_launch = true;
+            }
             return {State::executed, reply, changed};
         };
         host.on_say = [s, token](const std::string& txt) {
@@ -3471,6 +3522,8 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             }
             if (want_feedback && i + 1 == expanded_lines.size()) {
                 cobj["feedback_frame"] = true;
+            } else if (!want_feedback && client_label == "builtin" && after_ms == 0) {
+                cobj["feedback_frame"] = false;
             }
             ecu::safety::Verdict verdict;
             {
@@ -3837,8 +3890,10 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             if (!invalidated() && ready() && !content_updated()) {
                 // Navigation can outlast the usual compositor grace period.
                 // Use the existing deadline, never a second wait after it.
+                const auto unchanged_slack = s->capture_mode == "screen"
+                    ? std::chrono::milliseconds(280) : std::chrono::milliseconds(60);
                 const auto slack_end = wait_for_change ? deadline :
-                    std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+                    std::min(deadline, std::chrono::steady_clock::now() + unchanged_slack);
                 s->state_cv.wait_until(lock, slack_end, [&] {
                     return invalidated() || content_updated();
                 });

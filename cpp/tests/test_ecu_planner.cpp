@@ -25,6 +25,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -77,6 +78,11 @@ public:
     int port() const { return port_; }
     int calls() const { return calls_.load(); }
     std::string base_url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/v1"; }
+    void set_script(std::vector<std::string> replies) {
+        std::lock_guard<std::mutex> lk(script_mu_);
+        script_ = std::move(replies);
+        script_idx_ = 0;
+    }
 
 private:
     static void reply(ecu::Socket fd, const std::string& text) {
@@ -147,7 +153,16 @@ private:
                 }
                 int turn = ++calls_;
                 std::string sse;
-                if (req.find("\"model\":\"deepseek-flash\"") != std::string::npos) {
+                {
+                    std::lock_guard<std::mutex> lk(script_mu_);
+                    if (!script_.empty()) {
+                        const std::string r = script_idx_ < script_.size() ? script_[script_idx_++] : "done \"ok\"";
+                        sse = "data: {\"choices\":[{\"delta\":{\"content\":" + ecu::json::dump(Value(r + "\n")) + "},\"finish_reason\":\"stop\"}]}\n\n"
+                              "data: [DONE]\n\n";
+                    }
+                }
+                if (!sse.empty()) {
+                } else if (req.find("\"model\":\"deepseek-flash\"") != std::string::npos) {
                     assert(req.find("PRIVATE_THOUGHT") == std::string::npos);
                     assert(req.find("INVALID_ACTION") == std::string::npos);
                     const auto has = [&](const char* str) { return req.find(str) != std::string::npos; };
@@ -247,6 +262,9 @@ private:
 
     ecu::Socket fd_ = ecu::invalid_socket;
     int port_ = 0;
+    std::mutex script_mu_;
+    std::vector<std::string> script_;
+    size_t script_idx_ = 0;
     std::atomic<bool> stop_{false};
     std::atomic<int> calls_{0};
     std::thread th_;
@@ -734,6 +752,143 @@ void test_planner_sse_backends() {
 
 }  // namespace
 
+void test_compound_macros() {
+    MockSSEServer srv;
+#ifdef _WIN32
+    ecu::win::test::set(L"OPENAI_API_KEY", ecu::win::wide(ecu::crypto::random_hex(16)));
+    ecu::win::test::set(L"OPENAI_BASE_URL", ecu::win::wide(srv.base_url()));
+#else
+    ::setenv("OPENAI_API_KEY", "test-key", 1);
+    ::setenv("OPENAI_BASE_URL", srv.base_url().c_str(), 1);
+#endif
+    auto run_script = [&](const std::string& mode, const std::string& user_text,
+                          bool app_only, const std::vector<std::string>& replies,
+                          const std::function<ecu::planner::ActionReply(const std::string&, const std::string&)>& exec,
+                          std::vector<std::string>& seen_lines, std::vector<std::string>& seen_modes) {
+        srv.set_script(replies);
+        ecu::planner::TaskRequest req;
+        req.task_id = 42;
+        req.text = user_text;
+        req.provider_spec = "openai:gpt-test";
+        req.mode = mode;
+        req.max_turns = 4;
+        req.max_seconds = 10;
+        ecu::planner::PlannerHost host;
+        host.observe = [&](std::string&) -> std::optional<ecu::planner::FrameSnapshot> {
+            return ecu::planner::FrameSnapshot{1, 1280, 800, "/9j/4AAQSkZJRg==", "Chrome", true, 0, mode, app_only, {}, {}, {}, false};
+        };
+        host.execute_line = [&](const std::string& line, const std::string& route, const std::string&, const ecu::planner::BrowserGuard*) {
+            seen_lines.push_back(line);
+            seen_modes.push_back(route);
+            return exec(line, route);
+        };
+        std::atomic<bool> cancel{false};
+        return ecu::planner::run_task_loop(req, host, cancel);
+    };
+    const auto ok_exec = [](const std::string& line, const std::string&) {
+        return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
+    };
+
+    // 1. click_type aborts before typing if click is refused
+    {
+        std::vector<std::string> lines, modes;
+        auto refuse_click = [](const std::string& line, const std::string&) {
+            if (line.starts_with("click ")) return ecu::planner::ActionReply{ecu::planner::ActionReply::State::refused, "stale_target"};
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
+        };
+        run_script("drive", "fill box", false, {"click_type 100 200 \"hello\"", "done \"ok\""}, refuse_click, lines, modes);
+        assert(lines.size() == 1 && lines[0] == "click 100 200");
+    }
+    // 2. click_type_enter / goto_url / new_tab_url / newline blocked before ANY action under form_only
+    {
+        for (const auto* cmd : {
+                 "click_type_enter 100 200 \"hello\"",
+                 "goto_url \"https://example.com\"",
+                 "new_tab_url \"https://example.org\"",
+                 "click_type 100 200 \"a\\nb\"",
+             }) {
+            std::vector<std::string> lines, modes;
+            auto res = run_script("drive", "只填写 hello 不要回车", false, {cmd}, ok_exec, lines, modes);
+            assert(res.status == "stopped");
+            assert(lines.empty());
+        }
+    }
+    // 2b. click_type_enter chains all 3 steps in 1 turn on Chrome when allowed
+    {
+        std::vector<std::string> lines, modes;
+        auto res = run_script("drive", "search hello", false, {"click_type_enter 100 200 \"hello\"", "done \"ok\""}, ok_exec, lines, modes);
+        assert(res.status == "done" && res.turns == 2);
+        assert(lines.size() == 3 && lines[0] == "click 100 200" && lines[1] == "type \"hello\"" && lines[2] == "press return");
+    }
+    // 3. goto_url chains 3 primitives in 1 turn on display mode, rejects invalid scheme
+    {
+        std::vector<std::string> lines, modes;
+        auto res = run_script("drive", "open example", false, {"goto_url \"https://example.com\"", "done \"opened\""}, ok_exec, lines, modes);
+        assert(res.status == "done" && res.turns == 2);
+        assert(lines.size() == 3 && lines[1] == "type \"https://example.com\"" && lines[2] == "press return");
+        std::vector<std::string> bad_lines, bad_modes;
+        run_script("drive", "bad url", false, {"goto_url \"javascript:alert(1)\"", "done \"ok\""}, ok_exec, bad_lines, bad_modes);
+        assert(bad_lines.empty());
+    }
+    // 3b. goto_url stays chained in 1 turn even when intermediate steps omit feedback frames
+    {
+        srv.set_script({"goto_url \"https://example.com\"", "done \"opened\""});
+        std::vector<std::string> lines;
+        std::vector<bool> skip_flags;
+        bool next_skip = false;
+        ecu::planner::TaskRequest req;
+        req.task_id = 43;
+        req.text = "open example";
+        req.provider_spec = "openai:gpt-test";
+        req.mode = "auto";
+        req.max_turns = 4;
+        req.max_seconds = 10;
+        ecu::planner::PlannerHost host;
+        host.set_next_feedback_skip = [&](bool skip) { next_skip = skip; };
+        host.observe = [&](std::string&) -> std::optional<ecu::planner::FrameSnapshot> {
+            return ecu::planner::FrameSnapshot{1, 1280, 800, "/9j/4AAQSkZJRg==", "Chrome", true, 0, "auto", false, {}, {}, {}, false};
+        };
+        host.execute_line = [&](const std::string& line, const std::string&, const std::string&, const ecu::planner::BrowserGuard*) {
+            const bool sf = std::exchange(next_skip, false);
+            skip_flags.push_back(sf);
+            lines.push_back(line);
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)",
+                                             sf ? std::nullopt : std::optional<bool>(true)};
+        };
+        std::atomic<bool> cancel{false};
+        auto res = ecu::planner::run_task_loop(req, host, cancel);
+        assert(res.status == "done" && res.turns == 2);
+        assert(lines.size() == 3 && skip_flags.size() == 3);
+        assert(skip_flags[0] && skip_flags[1] && !skip_flags[2]);
+    }
+    // 4. new_tab_url & find_text & replace_text expand cleanly and preserve promoted route
+    {
+        std::vector<std::string> lines, modes;
+        auto res = run_script("drive", "new tab", false, {"new_tab_url \"https://example.org\"", "done \"ok\""}, ok_exec, lines, modes);
+        assert(res.status == "done" && lines.size() == 3 && lines[2] == "press return");
+        lines.clear(); modes.clear();
+        res = run_script("auto", "find", false, {"find_text \"Wingpin\"", "done \"ok\""}, ok_exec, lines, modes);
+        assert(res.status == "done" && lines.size() == 2 && lines[1] == "type \"Wingpin\"");
+#ifdef _WIN32
+        assert(modes.size() == 2 && modes[0] == "drive" && modes[1] == "drive");
+#endif
+        lines.clear(); modes.clear();
+        res = run_script("auto", "replace", false, {"replace_text \"ABC\"", "done \"ok\""}, ok_exec, lines, modes);
+        assert(res.status == "done" && lines.size() == 2 && lines[1] == "type \"ABC\"");
+#ifdef _WIN32
+        assert(modes.size() == 2 && modes[0] == "drive" && modes[1] == "drive");
+#endif
+    }
+#ifdef _WIN32
+    // 5. open auto-promotes to drive in Windows display auto mode
+    {
+        std::vector<std::string> lines, modes;
+        auto res = run_script("auto", "launch notepad", false, {"open \"notepad\"", "done \"ok\""}, ok_exec, lines, modes);
+        assert(res.status == "done" && lines.size() == 1 && lines[0] == "open \"notepad\"" && modes[0] == "drive");
+    }
+#endif
+}
+
 int main() {
 #ifdef _WIN32
     ecu::win::test::Root scratch;
@@ -742,6 +897,7 @@ int main() {
     test_live_backpressure();
     test_live_controller_fake();
     test_planner_sse_backends();
+    test_compound_macros();
     std::cout << "test_ecu_planner PASS\n";
     return 0;
 }

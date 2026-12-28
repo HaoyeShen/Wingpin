@@ -290,7 +290,43 @@ LRESULT CALLBACK model_catalog_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* s = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!s) return DefWindowProcW(hwnd, msg, wp, lp);
     auto& catalog = s->model_catalog;
+    const auto pal = dashboard_palette(s->dark_effective);
+    const COLORREF bg_col = s->dark_effective ? RGB(13, 22, 38) : RGB(242, 247, 255);
+    const COLORREF field_col = s->dark_effective ? RGB(26, 39, 60) : RGB(255, 255, 255);
+    const COLORREF text_col = native_color(pal.textPrimary);
+    static HBRUSH cat_bg_brush = nullptr;
+    static COLORREF cat_bg_cached = CLR_INVALID;
+    static HBRUSH cat_field_brush = nullptr;
+    static COLORREF cat_field_cached = CLR_INVALID;
+    auto ensure_brush = [](HBRUSH& br, COLORREF& cached, COLORREF col) -> HBRUSH {
+        if (!br || cached != col) {
+            if (br) DeleteObject(br);
+            br = CreateSolidBrush(col);
+            cached = col;
+        }
+        return br;
+    };
     switch (msg) {
+        case WM_ERASEBKGND: {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect(reinterpret_cast<HDC>(wp), &rc, ensure_brush(cat_bg_brush, cat_bg_cached, bg_col));
+            return 1;
+        }
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, text_col);
+            SetBkColor(dc, bg_col);
+            return reinterpret_cast<LRESULT>(ensure_brush(cat_bg_brush, cat_bg_cached, bg_col));
+        }
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, text_col);
+            SetBkColor(dc, field_col);
+            return reinterpret_cast<LRESULT>(ensure_brush(cat_field_brush, cat_field_cached, field_col));
+        }
         case WM_COMMAND:
             if (catalog.hwnd != hwnd) break;
             switch (LOWORD(wp)) {

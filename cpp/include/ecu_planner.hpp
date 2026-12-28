@@ -131,6 +131,9 @@ struct PlannerHost {
     std::function<void(uint64_t seq)> require_new_frame;
     // Read at the refusal boundary so owner changes apply even during a turn.
     std::function<int()> refusal_limit;
+    // Optional hint: intermediate steps of a non-guarded compound macro skip
+    // blocking frame waits while preserving every safety/privacy check.
+    std::function<void(bool skip)> set_next_feedback_skip;
 };
 
 /// Runs a complete multi-turn task loop in C++20 until done, stopped, or limit reached.

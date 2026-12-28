@@ -28,6 +28,7 @@ public:
     void destroy();
 
     void set_options(bool visible, bool trail, wpin::gfx::SparkLevel spark_level, bool record_pointer);
+    void set_remote_visible(bool remote_visible);
     void push_position(float screen_x, float screen_y, bool clicking);
     void preview_spark(float screen_x, float screen_y, wpin::gfx::SparkLevel level);
     void set_state(wpin::gfx::PointerState state);
@@ -52,6 +53,7 @@ private:
     bool show_trail_ = true;
     wpin::gfx::SparkLevel spark_level_ = wpin::gfx::SparkLevel::Full;
     bool record_pointer_ = true;
+    bool remote_visible_ = false;
     bool dirty_ = false;
     bool need_topmost_ = false;
     int last_ox_ = 0;
@@ -75,6 +77,7 @@ public:
 
     bool init(HINSTANCE inst);
     void destroy();
+    void set_remote_visible(bool remote_visible);
 
     void show_on_rect(const RECT& bounds);
     void hide();
@@ -105,6 +108,7 @@ private:
     RECT bounds_{};
     bool visible_ = false;
     bool has_bounds_ = false;
+    bool remote_visible_ = false;
     float elapsed_s_ = 0.0f;
     float render_accum_s_ = 0.0f;
 };

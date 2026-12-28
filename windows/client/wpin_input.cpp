@@ -350,7 +350,24 @@ bool InputArbiter::can_send_display_input_to(HWND target, std::string& reason_ou
 void WindowExecutor::set_target(HWND hwnd, DWORD expected_pid) {
     release_all_held();
     target_ = hwnd;
+    last_clicked_child_ = nullptr;
     target_pid_ = expected_pid ? expected_pid : window_pid(hwnd);
+}
+
+HWND WindowExecutor::resolve_bg_keyboard_target() const {
+    if (!target_ || !target_pid_) return target_;
+    const DWORD tid = GetWindowThreadProcessId(target_, nullptr);
+    if (tid) {
+        GUITHREADINFO gui{};
+        gui.cbSize = sizeof(gui);
+        if (GetGUIThreadInfo(tid, &gui) && gui.hwndFocus && within_target(gui.hwndFocus, target_, target_pid_)) {
+            return gui.hwndFocus;
+        }
+    }
+    if (last_clicked_child_ && IsWindow(last_clicked_child_) && within_target(last_clicked_child_, target_, target_pid_)) {
+        return last_clicked_child_;
+    }
+    return target_;
 }
 
 void WindowExecutor::set_arbiter(InputArbiter* arbiter) { arbiter_ = arbiter; }
@@ -382,8 +399,16 @@ bool WindowExecutor::prepare_drive(bool activate, std::string& reason) const {
         if (reason.empty()) reason = "stale_target";
         return false;
     }
-    if (activate && !display_scope_ && GetForegroundWindow() != target_ && !(arbiter_ && arbiter_->is_stopped()))
+    if (activate && !display_scope_ && GetForegroundWindow() != target_ && !(arbiter_ && arbiter_->is_stopped())) {
+        if (IsIconic(target_)) ShowWindow(target_, SW_RESTORE);
+        const DWORD fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+        const DWORD cur_tid = GetCurrentThreadId();
+        const bool attached = (fg_tid != 0 && fg_tid != cur_tid) && AttachThreadInput(fg_tid, cur_tid, TRUE) != 0;
+        BringWindowToTop(target_);
         SetForegroundWindow(target_);
+        if (attached) AttachThreadInput(fg_tid, cur_tid, FALSE);
+        for (int i = 0; i < 16 && GetForegroundWindow() != target_; ++i) Sleep(5);
+    }
     return true;
 }
 
@@ -397,11 +422,14 @@ InputReceipt WindowExecutor::check_drive(bool keyboard, const POINT* hit) const 
     gui.cbSize = sizeof(gui);
     if (!GetGUIThreadInfo(0, &gui) || (!display_pointer && gui.hwndActive != target_))
         return {false, false, "none", "target_not_active"};
-    if (keyboard && !within_target(gui.hwndFocus, target_, target_pid_))
+    const bool focus_ok = within_target(gui.hwndFocus, target_, target_pid_) ||
+                          (gui.hwndFocus == nullptr && gui.hwndActive == target_);
+    if (keyboard && !focus_ok)
         return {false, false, "none", "target_has_no_keyboard_focus"};
     if (keyboard && display_scope_) {
         RECT focus{};
-        if (!GetWindowRect(gui.hwndFocus, &focus) ||
+        HWND focus_hwnd = gui.hwndFocus ? gui.hwndFocus : target_;
+        if (!GetWindowRect(focus_hwnd, &focus) ||
             !within_display_bounds(target_, focus, display_bounds_, display_scope_))
             return {false, false, "none", "focus_outside_shared_display"};
     }
@@ -426,6 +454,7 @@ InputReceipt WindowExecutor::execute_click(int x, int y, const std::string& butt
     POINT point{};
     if (!target_point(bounds, x, y, point)) return {false, false, "none", "point_outside_target"};
     count = std::clamp(count, 1, 3);
+    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
 
     if (mode == InputMode::Background || mode == InputMode::Auto) {
         POINT client_pt = point;
@@ -435,6 +464,7 @@ InputReceipt WindowExecutor::execute_click(int x, int y, const std::string& butt
         POINT local = point;
         if (!within_target(dest, target_, target_pid_) || !ScreenToClient(dest, &local))
             return {false, false, "none", "stale_target"};
+        last_clicked_child_ = dest;
         const LPARAM lp = MAKELPARAM(local.x, local.y);
         UINT down = WM_LBUTTONDOWN, up = WM_LBUTTONUP;
         WPARAM key = MK_LBUTTON;
@@ -482,6 +512,7 @@ InputReceipt WindowExecutor::execute_move(int x, int y, InputMode mode) {
     if (!current_target() || !GetWindowRect(target_, &bounds)) return {false, false, "none", "stale_target"};
     POINT point{};
     if (!target_point(bounds, x, y, point)) return {false, false, "none", "point_outside_target"};
+    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
     const bool background = mode == InputMode::Background || mode == InputMode::Auto;
     if (background) {
         POINT local = point;
@@ -509,6 +540,7 @@ InputReceipt WindowExecutor::execute_drag(int x1, int y1, int x2, int y2, InputM
     POINT start{}, end{};
     if (!target_point(bounds, x1, y1, start) || !target_point(bounds, x2, y2, end))
         return {false, false, "none", "point_outside_target"};
+    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
     if (mode == InputMode::Drive) {
         std::string reason;
         if (!prepare_drive(true, reason)) return {false, false, "none", reason};
@@ -589,14 +621,45 @@ InputReceipt WindowExecutor::execute_scroll(int x, int y, int dx, int dy, InputM
     if (!current_target() || !GetWindowRect(target_, &bounds)) return {false, false, "none", "stale_target"};
     POINT point{};
     if (!target_point(bounds, x, y, point)) return {false, false, "none", "point_outside_target"};
+    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
+    const auto delta = [](int64_t value) { return std::clamp<int64_t>(value * WHEEL_DELTA, -32768, 32767); };
     if (mode == InputMode::Drive) {
+        std::string reason;
+        if (!prepare_drive(true, reason)) return {false, false, "none", reason};
         const auto ready = check_drive(false, &point);
         if (!ready.ok) return ready;
+        INPUT inputs[3]{};
+        UINT count = 0;
+        inputs[count++] = mouse_move(point);
+        if (dy != 0) {
+            auto& w = inputs[count++];
+            w.type = INPUT_MOUSE;
+            w.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            w.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(delta(dy)));
+            w.mi.dwExtraInfo = InputArbiter::kInjectedSignature;
+        }
+        if (dx != 0) {
+            auto& hw = inputs[count++];
+            hw.type = INPUT_MOUSE;
+            hw.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            hw.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(delta(-static_cast<int64_t>(dx))));
+            hw.mi.dwExtraInfo = InputArbiter::kInjectedSignature;
+        }
+        if (const UINT sent = SendInput(count, inputs, sizeof(INPUT)); sent != count) return send_failed(sent);
+        if (on_pointer_feedback) on_pointer_feedback(static_cast<float>(point.x), static_cast<float>(point.y), false);
+        return {true, false, "send_input", "drive scroll sent"};
     }
-    const auto delta = [](int64_t value) { return std::clamp<int64_t>(value * WHEEL_DELTA, -32768, 32767); };
+    HWND scroll_dest = target_;
+    POINT client_pt = point;
+    if (ScreenToClient(target_, &client_pt)) {
+        if (HWND child = ChildWindowFromPointEx(target_, client_pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+            child && within_target(child, target_, target_pid_)) {
+            scroll_dest = child;
+        }
+    }
     const LPARAM pos = MAKELPARAM(point.x, point.y);
-    if ((dy && !PostMessageW(target_, WM_MOUSEWHEEL, MAKEWPARAM(0, delta(dy)), pos)) ||
-        (dx && !PostMessageW(target_, WM_MOUSEHWHEEL, MAKEWPARAM(0, delta(-static_cast<int64_t>(dx))), pos))) {
+    if ((dy && !PostMessageW(scroll_dest, WM_MOUSEWHEEL, MAKEWPARAM(0, delta(dy)), pos)) ||
+        (dx && !PostMessageW(scroll_dest, WM_MOUSEHWHEEL, MAKEWPARAM(0, delta(-static_cast<int64_t>(dx))), pos))) {
         return {false, false, "post_message", "post_message_failed"};
     }
     if (on_pointer_feedback) on_pointer_feedback(static_cast<float>(point.x), static_cast<float>(point.y), false);
@@ -608,10 +671,14 @@ InputReceipt WindowExecutor::execute_type(const std::string& utf8, InputMode mod
     if (mode == InputMode::DryRun || mode == InputMode::Guide) return {true, false, "dry_run", "simulated type"};
     if (!current_target()) return {false, false, "none", "stale_target"};
     const auto text = utf8_to_wide(utf8);
+    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
     if (mode == InputMode::Background || mode == InputMode::Auto) {
+        HWND dest = resolve_bg_keyboard_target();
+        if (!within_target(dest, target_, target_pid_)) dest = target_;
         for (wchar_t ch : text) {
             if (arbiter_ && arbiter_->is_stopped()) return {false, true, "post_message", "type interrupted"};
-            if (!current_target() || !PostMessageW(target_, WM_CHAR, static_cast<WPARAM>(ch), 1))
+            if (!current_target() || !within_target(dest, target_, target_pid_) ||
+                !PostMessageW(dest, WM_CHAR, static_cast<WPARAM>(ch), 1))
                 return {false, false, "post_message", "post_message_failed"};
         }
         return {true, false, "post_message", "bg type posted"};
@@ -620,7 +687,7 @@ InputReceipt WindowExecutor::execute_type(const std::string& utf8, InputMode mod
     std::string reason;
     if (!prepare_drive(true, reason)) return {false, false, "none", reason};
     for (size_t i = 0; i < text.size();) {
-        INPUT inputs[4]{};
+        INPUT inputs[64]{};
         UINT count = 0;
         const auto append = [&](wchar_t ch) {
             auto& down = inputs[count++];
@@ -631,10 +698,13 @@ InputReceipt WindowExecutor::execute_type(const std::string& utf8, InputMode mod
             up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
             down.ki.dwExtraInfo = up.ki.dwExtraInfo = InputArbiter::kInjectedSignature;
         };
-        const wchar_t ch = text[i++];
-        append(ch);
-        if (ch >= 0xD800 && ch <= 0xDBFF && i < text.size()) append(text[i++]);
-
+        while (i < text.size() && count <= 60) {
+            const wchar_t ch = text[i];
+            const bool surrogate = (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < text.size());
+            if (surrogate && count > 58) break;
+            append(text[i++]);
+            if (surrogate) append(text[i++]);
+        }
         const auto ready = check_drive(true);
         if (!ready.ok) return ready;
         const UINT sent = SendInput(count, inputs, sizeof(INPUT));
@@ -681,6 +751,20 @@ InputReceipt WindowExecutor::execute_key(const std::string& combo, InputMode mod
     }
     if (hold && release) return {false, false, "none", "invalid_key_operation"};
     if (!release && arbiter_ && arbiter_->is_stopped()) return {false, true, "none", "stopped"};
+    std::vector<WORD> pre_keys;
+    if (!release) {
+        pre_keys = parse_combo(combo);
+        if (pre_keys.empty()) return {false, false, "none", "unknown key"};
+        if (mode == InputMode::Auto) {
+            const bool has_mod = pre_keys.size() > 1 && std::any_of(pre_keys.begin(), pre_keys.end(), [](WORD vk) {
+                return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+                       vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+                       vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+                       vk == VK_LWIN || vk == VK_RWIN;
+            });
+            if (GetForegroundWindow() == target_ || has_mod) mode = InputMode::Drive;
+        }
+    }
     std::string reason;
     if (mode == InputMode::Drive && !release && !prepare_drive(true, reason)) return {false, false, "none", reason};
 
@@ -717,7 +801,9 @@ InputReceipt WindowExecutor::execute_key(const std::string& combo, InputMode mod
             return {false, false, "none", "shortcut escapes the shared display"};
         }
     }
-    HeldKeys pressed{combo, mode, target_, target_pid_, {}};
+    HWND bg_dest = (mode == InputMode::Drive) ? target_ : resolve_bg_keyboard_target();
+    if (!within_target(bg_dest, target_, target_pid_)) bg_dest = target_;
+    HeldKeys pressed{combo, mode, bg_dest, target_pid_, {}};
     pressed.keys.reserve(keys.size());
     if (mode == InputMode::Drive) {
         std::vector<INPUT> inputs;
@@ -756,7 +842,8 @@ InputReceipt WindowExecutor::execute_key(const std::string& combo, InputMode mod
     }
     for (WORD vk : keys) {
         const bool stopped = arbiter_ && arbiter_->is_stopped();
-        if (stopped || !current_target() || !PostMessageW(target_, WM_KEYDOWN, vk, 1)) {
+        if (stopped || !current_target() || !within_target(bg_dest, target_, target_pid_) ||
+            !PostMessageW(bg_dest, WM_KEYDOWN, vk, 1)) {
             if (!release_keys(pressed)) held_.push_back(std::move(pressed));
             return {false, stopped, "post_message", stopped ? "stopped" : "post_message_failed"};
         }

@@ -20,9 +20,11 @@ int main() { return 0; }
 #include "ecu_win.hpp"
 
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shcore.h>
 #include <shellscalingapi.h>
+#include <tlhelp32.h>
 #include <wincodec.h>
 #include <windowsx.h>
 #include <wrl/client.h>
@@ -161,6 +163,7 @@ constexpr int kWindowScope = 222;
 constexpr int kDisplayScope = 223;
 constexpr int kChooseDisplay = 224;
 constexpr int kToggleLowLatencyWindow = 422;
+constexpr int kRemoteVisibleBase = 423; // 423=auto, 424=always_visible, 425=always_hide
 constexpr int kToggleLive = 923;
 constexpr int kToggleVisual = 924;
 constexpr int kChooseLiveMic = 925;
@@ -256,7 +259,9 @@ struct AppState {
 
     std::vector<WindowInfo> windows;
     int selected_win = -1;
-    std::string mode = "background";
+    std::string mode = "auto";
+    int remote_visible_mode = 0; // 0=auto-detect remote desktop, 1=always visible, 2=always hide
+    bool remote_detected = false;
     int quality_idx = 0; // 0=720p, 1=1080p, 2=4K, 3=Native
     float jpeg_quality = 0.72f;
     bool low_latency_window = false;
@@ -293,6 +298,9 @@ struct AppState {
     std::array<int, 7> history_daily{};
     bool popover_open = false;
     bool popover_details = false;
+    bool auto_hidden_for_task = false;
+    bool restore_main_after_task = false;
+    bool restore_popover_after_task = false;
     bool voice_listening = false;
     bool shortcut_talk_active = false;
     ULONGLONG shortcut_talk_started = 0;
@@ -317,6 +325,8 @@ struct AppState {
     HFONT main_font = nullptr, popover_font = nullptr, reply_font = nullptr;
     HBRUSH edit_brush = nullptr;
     COLORREF edit_background = CLR_INVALID;
+    HBRUSH card_edit_brush = nullptr;
+    COLORREF card_edit_bg = CLR_INVALID;
     Surface popover_surf, reply_surf;
     Point popover_hover{-1, -1}, reply_hover{-1, -1}, pointer_tip{};
     std::vector<HitBox> popover_hits, reply_hits;
@@ -555,10 +565,70 @@ void draw_toggle(CommandList& cl, AppState& s, const ThemePalette& p, Rect row, 
 #include "wpin_dashboard.inc"
 #include "wpin_dashboard_pages.inc"
 
+bool detect_remote_desktop_session() {
+    if (GetSystemMetrics(SM_REMOTESESSION) != 0) return true;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    static constexpr const wchar_t* kRemoteHosts[] = {
+        L"rcremote.exe", L"rc-remote.exe", L"rcr-secure.exe", L"rcr-windows.exe", L"rcr.exe",
+        L"uuremote.exe", L"gameviewer.exe", L"uu_remote.exe",
+        L"rustdesk.exe", L"anydesk.exe", L"teamviewer.exe", L"todesk.exe",
+        L"sunloginclient.exe", L"parsecd.exe", L"orayremote.exe",
+        L"nomachine.exe", L"vncserver.exe", L"tvnserver.exe",
+    };
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            for (const wchar_t* host : kRemoteHosts) {
+                if (_wcsicmp(pe.szExeFile, host) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && (_wcsnicmp(pe.szExeFile, L"rcr-", 4) == 0 ||
+                           _wcsnicmp(pe.szExeFile, L"uuremote", 8) == 0)) {
+                found = true;
+            }
+        } while (!found && Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+bool remote_session_visible(const AppState* s) {
+    const auto env = ecu::win::environment("WPIN_REMOTE_VISIBLE");
+    if (env == "1") return true;
+    if (env == "0") return false;
+    if (!s) return detect_remote_desktop_session();
+    if (s->remote_visible_mode == 1) return true;
+    if (s->remote_visible_mode == 2) return false;
+    return s->remote_detected;
+}
+
 void protect_window(HWND hwnd) {
+    if (!hwnd) return;
+    if (remote_session_visible(g_app)) {
+        SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        return;
+    }
     // 0x11 excludes the window on newer Windows. Server 2012 R2 uses monitor-only.
     if (!SetWindowDisplayAffinity(hwnd, 0x11)) SetWindowDisplayAffinity(hwnd, WDA_MONITOR);
 }
+
+void apply_all_window_affinities(AppState& s) {
+    s.remote_detected = detect_remote_desktop_session();
+    const bool remote_vis = remote_session_visible(&s);
+    if (s.main_hwnd) protect_window(s.main_hwnd);
+    if (s.popover_hwnd) protect_window(s.popover_hwnd);
+    if (s.reply_hwnd) protect_window(s.reply_hwnd);
+    if (s.model_catalog.hwnd) protect_window(s.model_catalog.hwnd);
+    s.pointer_overlay.set_remote_visible(remote_vis);
+    s.edge_glow_overlay.set_remote_visible(remote_vis);
+}
+
+#include "wpin_popup_ui.inc"
 
 void build_main_ui(AppState& s, CommandList& cl, float w, float h) {
     s.hits.clear();

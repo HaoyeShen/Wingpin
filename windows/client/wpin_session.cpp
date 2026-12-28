@@ -19,6 +19,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <timeapi.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -704,6 +705,7 @@ struct ClientSession::Impl {
             }
             if (transient_race && transient_hold_streak < 30) {
                 ++transient_hold_streak;
+                if (force) pending_forced_frame.store(true);
                 return FrameResult::unavailable;
             }
             bool state_changed = false;
@@ -1029,6 +1031,27 @@ struct ClientSession::Impl {
             Sleep(static_cast<DWORD>(std::clamp<int64_t>(arg("ms"), 0, 5000)));
             return {true, false, "none", "waited"};
         }
+        if (verb == "open") {
+            if (mode == InputMode::DryRun || mode == InputMode::Guide)
+                return {true, false, "dry_run", "simulated open"};
+            if (mode != InputMode::Drive)
+                return {false, false, "none", "display_input_requires_consent"};
+            const auto app = text("target").empty() ? text("app") : text("target");
+            if (app.empty() || app.size() > 512) return {false, false, "none", "invalid_open_target"};
+            if (app.find("..") != std::string::npos || app.find_first_of("|&;<>`$") != std::string::npos)
+                return {false, false, "none", "invalid_open_target"};
+            for (unsigned char ch : app) {
+                if (ch < 0x20 || ch == 0x7F) return {false, false, "none", "invalid_open_target"};
+            }
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, app.c_str(), -1, nullptr, 0);
+            if (wlen <= 1) return {false, false, "none", "invalid_open_target"};
+            std::wstring wide(static_cast<size_t>(wlen - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, app.c_str(), -1, wide.data(), wlen);
+            HINSTANCE ret = ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<intptr_t>(ret) <= 32)
+                return {false, false, "shell_execute", "open_failed"};
+            return {true, false, "shell_execute", "opened"};
+        }
         const bool pointer = verb == "click" || verb == "double" || verb == "move" ||
                              verb == "scroll" || verb == "drag";
         const bool keyboard = verb == "type" || verb == "press" || verb == "hold";
@@ -1075,10 +1098,17 @@ struct ClientSession::Impl {
         gui.cbSize = sizeof(gui);
         RECT focus{};
         DWORD pid = 0;
-        if (!GetGUIThreadInfo(0, &gui) || gui.hwndActive != window->hwnd || !gui.hwndFocus ||
-            !GetWindowThreadProcessId(gui.hwndFocus, &pid) || pid != window->pid ||
-            GetAncestor(gui.hwndFocus, GA_ROOT) != window->hwnd || !GetWindowRect(gui.hwndFocus, &focus) ||
-            !display_input_is_clear(*window, focus))
+        bool focus_valid = GetGUIThreadInfo(0, &gui) && gui.hwndActive == window->hwnd;
+        if (focus_valid) {
+            if (gui.hwndFocus) {
+                focus_valid = GetWindowThreadProcessId(gui.hwndFocus, &pid) != 0 && pid == window->pid &&
+                              GetAncestor(gui.hwndFocus, GA_ROOT) == window->hwnd &&
+                              GetWindowRect(gui.hwndFocus, &focus) != 0;
+            } else {
+                focus = window->bounds;
+            }
+        }
+        if (!focus_valid || !display_input_is_clear(*window, focus))
             return {false, false, "none", "stale_target: focus is protected or has changed"};
         select_display_window(*window);
         if (verb == "type") return executor.execute_type(text("text"), mode);
@@ -1265,10 +1295,12 @@ struct ClientSession::Impl {
             if (!r.ok && !r.detail.empty()) rv["error"] = r.detail;
             const auto* feedback = cmd.get("feedback_frame");
             const bool wants_feedback = feedback && feedback->as_bool();
+            const bool skip_feedback = feedback && feedback->is_bool() && !feedback->as_bool();
             if (wants_feedback) rv["feedback_after"] = *rv.get("at");
-            if (r.ok && !r.interrupted && verb != "move" && r.via == "post_message") {
+            if (!skip_feedback && r.ok && !r.interrupted && verb != "move" &&
+                (r.via == "post_message" || (display && (r.via == "send_input" || r.via == "shell_execute" || r.via == "uia")))) {
                 refresh_after_batch = FrameRequest::after_posted_input;
-            } else if (refresh_after_batch == FrameRequest::none &&
+            } else if (!skip_feedback && refresh_after_batch == FrameRequest::none &&
                        (wants_feedback || (r.ok && verb != "move" && (r.via == "uia" || r.via == "send_input")))) {
                 refresh_after_batch = FrameRequest::immediate;
             }
@@ -1311,7 +1343,8 @@ struct ClientSession::Impl {
             handle_command_batch(*data);
         } else if (type == "ax.query" && data && data->is_object()) {
             const std::string qid = data->get("query_id") ? data->get("query_id")->as_string_or("") : "";
-            const std::string op = data->get("op") ? data->get("op")->as_string_or("") : "";
+            const std::string op = data->get("kind") ? data->get("kind")->as_string_or("")
+                                 : (data->get("op") ? data->get("op")->as_string_or("") : "");
             ecu::json::Value resp = ecu::json::Value::object();
             resp["query_id"] = qid;
             if (op == "native_windows") {
@@ -1320,16 +1353,26 @@ struct ClientSession::Impl {
                 if (inspect_window(target, wi)) {
                     ecu::json::Value w = ecu::json::Value::object();
                     w["id"] = static_cast<int64_t>(wi.hwnd & 0xFFFFFFFFULL);
+                    w["app"] = wi.app_name;
+                    w["app_id"] = wi.app_name;
                     w["title"] = wi.title;
                     w["x"] = wi.x; w["y"] = wi.y; w["w"] = wi.w; w["h"] = wi.h;
                     arr.as_array().push_back(std::move(w));
                 }
                 resp["native_windows"] = std::move(arr);
             } else {
-                last_controls = query_controls(target, 120);
+                HWND query_hwnd = target;
+                if (display && (!query_hwnd || !IsWindow(query_hwnd))) query_hwnd = GetForegroundWindow();
+                last_controls = query_controls(query_hwnd, 120);
                 resp["table"] = last_controls.table_id;
                 ecu::json::Value arr = ecu::json::Value::array();
                 for (const auto& c : last_controls.controls) arr.as_array().push_back(control_to_json(c));
+                resp["selected_window"] = ecu::json::Value::Object{
+                    {"id", static_cast<int64_t>(reinterpret_cast<uintptr_t>(query_hwnd) & 0xFFFFFFFFULL)}};
+                resp["native_table"] = ecu::json::Value::Object{
+                    {"table", last_controls.table_id},
+                    {"frame_seq", static_cast<int64_t>(last_seq)},
+                    {"elements", arr}};
                 resp["elements"] = std::move(arr);
                 if (!last_controls.error.empty()) resp["error"] = last_controls.error;
             }
@@ -1527,7 +1570,7 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
     impl_->cap_thread = std::thread([this, low_latency_window, display = monitor != nullptr,
                                      requested_capture_mta, record_capture_schedule] {
         const bool tuned = !display && use_window_tuning();
-        const WindowTimer resolution(tuned && (low_latency_window || impl_->lab_bg_timer));
+        const WindowTimer resolution(display || (tuned && (low_latency_window || impl_->lab_bg_timer)));
 #ifdef WPIN_HAS_RTC
         std::optional<WindowTimer> visual_timer;
 #endif
@@ -1538,13 +1581,20 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
         const auto capture_apartment = capture_mta ? capture_detail::initialize_capture_worker_mta() : S_OK;
         using Clock = std::chrono::steady_clock;
         constexpr auto capture_interval = std::chrono::milliseconds(33);
+        static constexpr int kDisplayUnchangedMs[] = {6, 12, 18, 26, 36, 48};
         constexpr auto posted_input_retry_interval = std::chrono::milliseconds(4);
         auto next_capture = Clock::now();
         std::optional<Clock::time_point> follow_up;
         double follow_up_requested_s = 0.0;
+        bool active_input_retry = false;
+        int unchanged_retries = 0;
+        int transient_retries = 0;
         while (impl_->running.load()) {
             if (impl_->stop_pending.exchange(false)) {
                 follow_up.reset();
+                active_input_retry = false;
+                unchanged_retries = 0;
+                transient_retries = 0;
                 impl_->executor.release_all_held();
                 if (impl_->display) impl_->display_capturer.release_capture_resources();
                 else impl_->capturer.release_capture_resources();
@@ -1559,7 +1609,12 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
             const bool frame_ready = impl_->visual_frame_ready.exchange(false);
             if (frame_ready) impl_->service_visual(visual_epoch);
 #endif
-            if (follow_up && (impl_->paused.load() || impl_->arbiter.is_stopped())) follow_up.reset();
+            if (follow_up && (impl_->paused.load() || impl_->arbiter.is_stopped())) {
+                follow_up.reset();
+                active_input_retry = false;
+                unchanged_retries = 0;
+                transient_retries = 0;
+            }
             Impl::FrameRequest request;
             Clock::time_point started;
             bool refresh, retry_due, capture_due;
@@ -1582,6 +1637,10 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
             }
             if (capture_due) {
                 follow_up.reset();
+                if (request == Impl::FrameRequest::after_posted_input) {
+                    active_input_retry = true;
+                    unchanged_retries = 0;
+                }
                 const bool force = refresh || retry_due || impl_->pending_forced_frame.load();
                 const auto capture_started = Clock::now();
                 const auto capture = impl_->push_frame(force, capture_apartment, schedule);
@@ -1593,11 +1652,30 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
                     impl_->prior_capture_periodic = !refresh && !retry_due;
                 }
                 next_capture = capture_finished + capture_interval;
-                // Give queued input one more guarded capture if the pixels stayed still.
-                // Let a changed frame reach the observer without another capture ahead of it.
-                if (capture == Impl::FrameResult::unchanged && request == Impl::FrameRequest::after_posted_input &&
-                    !impl_->paused.load() && !impl_->arbiter.is_stopped()) {
-                    follow_up = started + posted_input_retry_interval;
+                if (capture == Impl::FrameResult::changed) {
+                    active_input_retry = false;
+                    unchanged_retries = 0;
+                    transient_retries = 0;
+                } else if (capture == Impl::FrameResult::unchanged) {
+                    transient_retries = 0;
+                    if (active_input_retry && !impl_->paused.load() && !impl_->arbiter.is_stopped()) {
+                        if (!display) {
+                            if (request == Impl::FrameRequest::after_posted_input) {
+                                follow_up = started + posted_input_retry_interval;
+                                follow_up_requested_s = schedule.forced_requested_s;
+                            }
+                            active_input_retry = false;
+                        } else if (unchanged_retries < static_cast<int>(std::size(kDisplayUnchangedMs))) {
+                            follow_up = capture_finished + std::chrono::milliseconds(kDisplayUnchangedMs[unchanged_retries++]);
+                            follow_up_requested_s = schedule.forced_requested_s;
+                        } else {
+                            active_input_retry = false;
+                        }
+                    }
+                } else if (display && force && impl_->transient_hold_streak > 0 && transient_retries < 12 &&
+                           !impl_->paused.load() && !impl_->arbiter.is_stopped()) {
+                    ++transient_retries;
+                    follow_up = capture_finished + std::chrono::milliseconds(8);
                     follow_up_requested_s = schedule.forced_requested_s;
                 }
             }
@@ -1772,8 +1850,17 @@ bool ClientSession::send_task(const std::string& text, const std::string& provid
         return started;
     }
 #endif
+    uint32_t after_seq = 0;
+    {
+        std::lock_guard lock(impl_->mu);
+        after_seq = impl_->last_seq;
+    }
+    const double after_ts = steady_s();
+    impl_->request_frame(Impl::FrameRequest::immediate);
     ecu::json::Value d = ecu::json::Value::object();
     d["text"] = text;
+    d["fresh_frame_after"] = after_ts;
+    d["fresh_frame_after_seq"] = static_cast<int64_t>(after_seq);
     if (!provider_override.empty()) d["provider"] = provider_override;
     return impl_->send_env("input.text.append", std::move(d));
 }
@@ -1882,10 +1969,14 @@ bool ClientSession::set_realtime_visual(bool enabled, std::string& error) {
         return true;
     }
     if (!impl_->visual_epoch.empty()) return true;
-    if (impl_->display || !impl_->connected.load() || impl_->paused.load() || !impl_->target_is_available() ||
-        !impl_->hold_reason.empty() || impl_->cfg.mode != "background" ||
+    const bool mode_ok = impl_->display
+        ? (impl_->cfg.mode == "drive" && impl_->cfg.drive_allowed)
+        : (impl_->cfg.mode == "background" || impl_->cfg.mode == "auto" ||
+           (impl_->cfg.mode == "drive" && impl_->cfg.drive_allowed));
+    if (!impl_->connected.load() || impl_->paused.load() || !impl_->target_is_available() ||
+        !impl_->hold_reason.empty() || !mode_ok ||
         !impl_->last_seq || impl_->live || impl_->visual_task_running.load()) {
-        error = "请先在后台模式连接一个可共享窗口，并结束实时协作。";
+        error = "请先连接可共享的窗口或屏幕（前台操作需已授权），并结束实时协作。";
         return false;
     }
     impl_->visual_epoch = "video_" + ecu::crypto::random_hex(16);
@@ -1933,8 +2024,11 @@ bool ClientSession::start_visual_task(std::string text, std::string provider, st
     impl_->visual_task_running.store(true);
     const auto id = "video-" + std::to_string(++impl_->visual_task_serial);
     const auto epoch = impl_->visual_epoch;
-    impl_->visual_task = std::thread([this, id, epoch, text = std::move(text), provider = std::move(provider)]() mutable {
-        impl_->run_visual_task(id, std::move(text), std::move(provider), epoch);
+    const uint32_t min_seq = impl_->last_seq;
+    const double min_at = steady_s();
+    impl_->request_frame(Impl::FrameRequest::immediate);
+    impl_->visual_task = std::thread([this, id, epoch, min_seq, min_at, text = std::move(text), provider = std::move(provider)]() mutable {
+        impl_->run_visual_task(id, std::move(text), std::move(provider), epoch, min_seq, min_at);
     });
     return true;
 #else

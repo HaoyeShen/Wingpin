@@ -212,24 +212,20 @@ void draw_dashboard_experience(AppState& s, CommandList& cl, const ThemePalette&
                       spark_labels[i], static_cast<int>(s.spark_level) == i, 415 + i);
         }
 
-        const Rect modes{x0, 241, content_w, 66};
-        dashboard_page_card(cl, p, modes);
-        dashboard_icon(cl, modes.x + 11, modes.y + 22, "▤", dashboard_page_accent(p));
-        cl.text({modes.x + 40, modes.y + (s.display_scope ? 10.0f : 16.0f), 90, 34},
-                tr(L, "操作模式", "Mode"), 14, p.textPrimary, 650);
-        if (s.display_scope) {
-            cl.text({modes.x + 40, modes.y + 39, 100, 18},
-                    tr(L, "整屏固定前台", "Display uses Drive"), 11, p.warning, 500);
-        }
-        const char* mode_values[] = {"dry-run", "auto", "background", "drive", "guide"};
-        const char* mode_labels[] = {tr(L, "模拟", "Dry run"), tr(L, "自动", "Auto"),
-                                     tr(L, "后台", "Background"), tr(L, "前台", "Foreground"),
-                                     tr(L, "引导", "Guide")};
-        const float mode_w = (modes.w - 164) / 5;
-        for (int i = 0; i < 5; ++i) {
-            draw_pill(cl, s, p, {modes.x + 126 + i * (mode_w + 6), modes.y + 17, mode_w, 32},
-                      mode_labels[i], s.display_scope ? i == 3 : s.mode == mode_values[i],
-                      s.display_scope ? 0 : 210 + i);
+        const Rect remote_card{x0, 241, content_w, 66};
+        dashboard_page_card(cl, p, remote_card);
+        dashboard_icon(cl, remote_card.x + 11, remote_card.y + 22, "◎", dashboard_page_accent(p));
+        cl.text({remote_card.x + 40, remote_card.y + 10.0f, 148, 24},
+                tr(L, "远程桌面可见性", "Remote visibility"), 13.5f, p.textPrimary, 650);
+        cl.text({remote_card.x + 40, remote_card.y + 36.0f, 152, 20},
+                s.remote_detected ? tr(L, "已检测到远程桌面", "Remote session detected")
+                                  : tr(L, "当前为本机防截屏", "Local capture protection"),
+                11, s.remote_detected ? p.success : p.textSecondary, 500);
+        const char* rv_labels[] = {tr(L, "自动区分", "Auto"), tr(L, "远程可见", "Visible"), tr(L, "始终隐藏", "Always hide")};
+        const float rv_w = (remote_card.w - 216) / 3;
+        for (int i = 0; i < 3; ++i) {
+            draw_pill(cl, s, p, {remote_card.x + 196 + i * (rv_w + 6), remote_card.y + 17, rv_w, 32},
+                      rv_labels[i], s.remote_visible_mode == i, kRemoteVisibleBase + i);
         }
 
         const Rect edge{x0, 319, 174, 59};
@@ -448,8 +444,8 @@ void draw_dashboard_permissions(AppState& s, CommandList& cl, const ThemePalette
                       "Share everything visible on this display and allow input in multiple windows."),
                 13, p.textSecondary, 500, 0, true);
         cl.text({scope.x + 16, scope.y + 199, scope.w - 32, 48},
-                tr(L, "窗口录制及实时视觉需要单窗口共享。",
-                      "Window recording and realtime visual control require window sharing."),
+                tr(L, "支持全自动操作与实时视觉控制；单窗口录制仅限单窗口共享。",
+                      "Supports auto control and realtime visual mode; recording is window-only."),
                 12, p.textSecondary, 500, 0, true);
     } else {
         if (s.windows.empty()) {
@@ -627,10 +623,12 @@ std::vector<std::string> dashboard_history_detail_lines(std::string_view detail,
             const wchar_t letter = text[end];
             const bool surrogate_pair = letter >= 0xD800 && letter <= 0xDBFF &&
                                         end + 1 < text.size() && text[end + 1] >= 0xDC00 && text[end + 1] <= 0xDFFF;
-            float glyph_width = 7.2f;
+            float glyph_width = 8.4f;
             if (letter == L'\r') glyph_width = 0;
             else if (letter == L'\t') glyph_width = 28;
-            else if (letter >= 0x100 || letter == L'W' || letter == L'M') glyph_width = 13.0f;
+            else if (letter >= 0x100) glyph_width = 14.8f;
+            else if (letter == L'W' || letter == L'M') glyph_width = 13.5f;
+            else if ((letter >= L'A' && letter <= L'Z') || letter == L'_') glyph_width = 10.2f;
             if (end > start && advance + glyph_width > width) {
                 if (break_at > start) end = break_at;
                 break;

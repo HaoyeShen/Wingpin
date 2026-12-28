@@ -51,6 +51,12 @@ void record_verified_scan(const WindowScanState& before_state, const std::string
 /// Invalidates any cached baseline for `hwnd` (e.g. when a capture target changes).
 void invalidate_window(HWND hwnd);
 
+/// Enables multi-window display scanning mode without self-invalidating cached
+/// baselines between sibling desktop windows. Transitioning on or off bumps
+/// `destroy_epoch_` once, and while enabled every destroy event conservatively
+/// bumps `destroy_epoch_` globally (never skipping foreign/caret destroys).
+void set_multi_window_mode(bool enabled);
+
 /// Exposes current WinEventHook mutation epoch for `hwnd` (for diagnostics/tests).
 uint64_t current_mutation_epoch(HWND hwnd);
 std::string debug_stats_json();

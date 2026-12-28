@@ -332,6 +332,10 @@ struct SSESession::Impl {
                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
             win::require(session.value != nullptr);
             win::require(WinHttpSetTimeouts(session.value, 10000, 10000, 30000, 90000) != FALSE);
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+            DWORD h2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            (void)WinHttpSetOption(session.value, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &h2, sizeof(h2));
+#endif
         }
         if (!connection.value || host != url.host || port != url.port || secure != url.secure) {
             connection.reset();
@@ -356,7 +360,7 @@ static long run_sse(HINTERNET shared_conn, const win::Url& parsed_url, const Hea
     if (req.status < 200 || req.status >= 300) {
         if (req.status == 400 && error) {
             const auto content = req.all(65536);
-            for (auto key : {"max_completion_tokens", "temperature", "max_tokens", "detail", "reasoning_effort"})
+            for (auto key : {"max_completion_tokens", "temperature", "max_tokens", "detail", "reasoning_effort", "thinking"})
                 if (content.find(key) != content.npos) {
                     if (!error->empty()) error->push_back(',');
                     error->append(key);
