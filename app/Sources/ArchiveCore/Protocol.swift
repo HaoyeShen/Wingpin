@@ -872,7 +872,7 @@ public enum ArchiveProfile {
 }
 
 public enum ExCUse {
-    public static let version = "1.3.23"
+    public static let version = "1.3.24"
     public static let clientName = "Wingpin.app/\(version)"
     /// Value put in kCGEventSourceUserData on every event Wingpin posts, so the
     /// listen-only tap can tell agent input from user input.

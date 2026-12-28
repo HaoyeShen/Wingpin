@@ -3,7 +3,7 @@
 **Wingpin（WPin）** 是面向 **macOS（Apple Silicon，macOS 14 及以上）** 与 **Windows x64** 的原生桌面助手，不再仅面向 Apple Silicon Mac。输入任务、按住快捷键说话，或从 MCP 客户端发出指令。你选择共享的应用或显示器，Wingpin 观察当前画面、执行动作，再用新画面核对结果。
 
 - **Windows x64（安装包 · `1.3.24`）**：**[下载 Setup EXE（7.9 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.24)　[Windows 源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
-- **macOS（Apple Silicon · 构建 27）**：**[下载 DMG（22.6 MB）](https://raw.githubusercontent.com/HaoyeShen/Wingpin/3543db9102a2942e17e60c34beecb3148816e8b1/v1.3.23/Wingpin-1.3.23-macOS-arm64.dmg)**　[SHA-256 校验文件](https://raw.githubusercontent.com/HaoyeShen/Wingpin/3543db9102a2942e17e60c34beecb3148816e8b1/v1.3.23/Wingpin-1.3.23-macOS-arm64.dmg.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23)
+- **macOS（Apple Silicon · `1.3.24` / 构建 28）**：**[下载 DMG（22.9 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-macOS-arm64.dmg)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-macOS-arm64.dmg.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.24)
 
 macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视觉通道；Windows x64 端采用自研 `WPinGfx`、Win32/UIA 原生客户端、WebRTC 与同一套 C++20 后端。两端运行时均无需 Python。
 
@@ -14,18 +14,18 @@ macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视�
   </picture>
 </p>
 
-## 这一版有什么变化
+## 这一版有什么变化（`1.3.24`）
 
-- **清理任务记录**　可以删除单条记录、清理搜索结果或清空已结束的任务。修复确认框中「删除」按不下去的问题。确认前会显示范围，运行中和排队中的任务会保留。
-- **控制台与预览**　从六张卡片查看共享范围、接入状态、系统权限、任务模型、任务记录和操作体验。常用项直接显示，其他选项收进高级设置。共享预览复用通过隐私检查的画面，暂停操控或撤销共享时隐藏。
-- **操作与反馈**　改进 Chrome 单网址任务的回车校验、原生按钮点击后的画面核对和多指针显示。任务结束时立即清除指针和状态提示，暂停时保留 10 秒。
-- **实时协作**　短暂网络阻塞时优先发送近期语音，降低图片发送频率。连续 8 秒无法完成写入时仍会停止共享。
+- **macOS 单窗口录制与可录制指针**　新增自带单窗口录制（ScreenCaptureKit 直接采集指定窗口、合成虚拟指针与动效、按应用隔离声音、密码框遮罩、保存至 `~/Movies/Wingpin/`）与独立可录制指针图层；菜单栏高 CPU 占用修复（样式缓存与重复赋值保护）；支持指针旁模型提问与直接回复。
+- **速度与连接复用（双端通用）**　新增 6 类安全组合宏（`click_type`、`click_type_enter`、`replace_text`、`find_text`、`goto_url`、`new_tab_url`）与展开前守卫、宏内免阻塞串联（`skip_feedback`）、`SSESessionPool` 连接池复用（含 `stream_complete` 同帧修复）、DeepSeek `thinking: disabled` 快速路径与 `after_app_launch` 启动弹性等待。
+- **Windows x64 升级**　新增 `Display-DXGI` 整屏抓帧、多窗口隐私扫描缓存、远程可见性切换、任务期间主窗口自动隐藏/恢复与统一深/浅色自定义弹窗。
+- **保留原有安全边界**　单应用共享、密码框黑遮罩、`AXSecureTextField` 整表拦截、`SafetyGate`、人工接管、双击 `Esc` 急停与 `stale_*` 检查均未削弱。
 
 <p align="center">
   <img src="docs/images/settings.png" width="980" alt="Wingpin 深浅色控制台和共享预览，使用合成画面">
 </p>
 
-[安装](#安装) · [使用指南](docs/guide.md) · [延迟对照与复测](benchmarks/latency.md) · [从源码构建](#从源码构建) · [测试与验证](docs/testing.md) · [通信协议](protocol/ex_c_use-protocol.v1.json) · [上一版更新](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.22)
+[安装](#安装) · [使用指南](docs/guide.md) · [延迟对照与复测](benchmarks/latency.md) · [从源码构建](#从源码构建) · [测试与验证](docs/testing.md) · [通信协议](protocol/ex_c_use-protocol.v1.json) · [上一版更新](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23)
 
 <details>
 <summary>查看任务浮窗和清理确认框</summary>
@@ -41,9 +41,9 @@ macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视�
 
 ## 安装
 
-### macOS（Apple Silicon · macOS 14+）
+### macOS（Apple Silicon · macOS 14+ · `1.3.24` / 构建 28）
 
-1. 升级前先停止任务并退出旧版。打开[安装镜像](https://raw.githubusercontent.com/HaoyeShen/Wingpin/3543db9102a2942e17e60c34beecb3148816e8b1/v1.3.23/Wingpin-1.3.23-macOS-arm64.dmg)，将 **Wingpin** 拖入 **Applications（应用程序）**，从「应用程序」启动。
+1. 升级前先停止任务并退出旧版。打开[安装镜像](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-macOS-arm64.dmg)，将 **Wingpin** 拖入 **Applications（应用程序）**，从「应用程序」启动。
 2. 应用更名后沿用原有偏好、钥匙串服务标识和 MCP 工具名。请在「接入中心」检查已有客户端的启动路径，重新接入仍指向旧名称的客户端，然后重启对应的 MCP 会话。
 3. 本版使用本机临时签名，未经 Apple 公证。请先核对来源和校验值。首次启动或升级时 macOS 可能要求重新授权屏幕录制和辅助功能。
 
@@ -53,10 +53,10 @@ macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视�
 将同一版本的 DMG 和 `.sha256` 文件放在同一目录，再在终端进入该目录。结果应为 `OK`。
 
 ```sh
-shasum -a 256 -c Wingpin-1.3.23-macOS-arm64.dmg.sha256
+shasum -a 256 -c Wingpin-1.3.24-macOS-arm64.dmg.sha256
 ```
 
-镜像的 SHA-256 为 `efb3221e51961259c77e6904bda29e17fa7a3ff1b65bbd074f6fb805e0d780a5`。
+镜像的 SHA-256 为 `6acc3e51b850228e137fc810327150f160c4c162968b06e037e359fe72d18c14`。
 
 </details>
 
