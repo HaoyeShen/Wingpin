@@ -196,9 +196,20 @@ public enum CommandParser {
     ].merging(DrawParser.aliases) { a, _ in a }
     static let stringVerbs: Set<String> = ["type", "say", "done", "note", "open"]
 
+    static func matchingQuotePair(_ text: String) -> (open: Character, close: Character)? {
+        guard text.count >= 2, let first = text.first, let last = text.last else { return nil }
+        switch first {
+        case "\"", "'": return last == first ? (first, last) : nil
+        case "“": return last == "”" ? (first, last) : nil
+        case "„": return (last == "”" || last == "“") ? (first, last) : nil
+        case "‘": return last == "’" ? (first, last) : nil
+        default: return nil
+        }
+    }
+
     static func unquote(_ text: String) -> String {
         let s = text.trimmingCharacters(in: .whitespaces)
-        guard s.count >= 2, let f = s.first, f == s.last, f == "\"" || f == "'" else { return s }
+        guard matchingQuotePair(s) != nil else { return s }
         let inner = Array(s.dropFirst().dropLast())
         var out = ""
         var i = 0
@@ -222,11 +233,7 @@ public enum CommandParser {
     }
 
     static func clean(_ line: String) -> String {
-        var s = line
-        for (a, b) in [("“", "\""), ("”", "\""), ("„", "\""), ("‘", "'"), ("’", "'")] {
-            s = s.replacingOccurrences(of: a, with: b)
-        }
-        s = s.trimmingCharacters(in: .whitespaces)
+        var s = line.trimmingCharacters(in: .whitespaces)
         // strip one prefix: bullets, "1." / "1)", or backticks
         if let r = s.range(of: #"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)"#, options: .regularExpression) {
             s.removeSubrange(r)
@@ -316,9 +323,12 @@ public enum CommandParser {
 
         if stringVerbs.contains(verb) {
             var r = rest
-            let quoted = r.count >= 2 && (r.first == "\"" || r.first == "'") && r.last == r.first
-            if !quoted, verbWord.first?.isUppercase == true { return nil }
             if r.hasPrefix(":") { r = String(r.dropFirst()).trimmingCharacters(in: .whitespaces) }
+            let quoted = matchingQuotePair(r) != nil
+            if !quoted, let first = r.first, ["\"", "'", "“", "„", "‘"].contains(first) {
+                return bad("mismatched quotes")
+            }
+            if !quoted, verbWord.first?.isUppercase == true { return nil }
             let text = unquote(r)
             switch verb {
             case "type":
@@ -383,7 +393,7 @@ public enum CommandParser {
             guard !rest.isEmpty else { return bad("press needs KEY[+KEY]") }
             // Only a single quoted Return is an alternative spelling. Never
             // infer a submission from prose, trailing tokens or text payloads.
-            if rest.count >= 2, let quote = rest.first, (quote == "\"" || quote == "'"), rest.last == quote,
+            if matchingQuotePair(rest) != nil,
                Keys.normalize(String(rest.dropFirst().dropLast())) == "return" {
                 return ok(.press(keys: ["return"]))
             }
@@ -434,7 +444,7 @@ extension CommandParser {
         var tail = raw.trimmingCharacters(in: .whitespaces)
         if tail.hasPrefix(":") { tail = String(tail.dropFirst()).trimmingCharacters(in: .whitespaces) }
         if tail.isEmpty { return "" }
-        guard tail.count >= 2, let f = tail.first, f == "\"" || f == "'", tail.last == f else { return nil }
+        guard matchingQuotePair(tail) != nil else { return nil }
         let text = unquote(tail).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         guard text.count <= maxLabelChars, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else { return nil }
@@ -464,7 +474,7 @@ extension CommandParser {
             return tail.isEmpty ? ok(.focusElement(n: n)) : bad("focus #N takes no options")
         default:
             if tail.hasPrefix(":") { tail = String(tail.dropFirst()).trimmingCharacters(in: .whitespaces) }
-            let quoted = tail.count >= 2 && (tail.first == "\"" || tail.first == "'") && tail.last == tail.first
+            let quoted = matchingQuotePair(tail) != nil
             guard quoted else { return bad("type #N needs quoted text: type #N \"text\"") }
             let text = unquote(tail)
             if text.isEmpty { return bad("type needs text") }

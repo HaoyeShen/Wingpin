@@ -198,7 +198,7 @@ def receipt(ws, c, ok=True, err=None, via="none"):
     send(ws, "computer.command.results", results=[r])
 
 
-def drain(ws, on_ax=None, on_cmd=None, timeout=9):
+def drain(ws, on_ax=None, on_cmd=None, on_refresh=None, timeout=9):
     end = time.monotonic() + timeout
     info = {"ax": [], "cmd": [], "say": [], "turns": [], "last": {}, "refresh": 0}
     while time.monotonic() < end:
@@ -219,6 +219,8 @@ def drain(ws, on_ax=None, on_cmd=None, timeout=9):
             info["say"].append(d["text"])
         elif event == "media.frame.refresh":
             info["refresh"] += 1
+            if on_refresh:
+                on_refresh(ws, info["refresh"])
         elif event == "confirm.request":
             raise AssertionError("unexpected confirmation, no approval")
         elif event == "task.updated":
@@ -463,14 +465,20 @@ def refusal(owner=True):
 
 def live_limit():
     with Replay(lambda r, i: "click 33 44") as rp, session(rp, cap=False, limit=8) as (ws, _sock):
+        latest = [0]
 
         def oncmd(ws, c, i):
+            latest[0] = max(latest[0], c["frame_seq"])
             if i == 1:
                 limits(ws, 3)
             receipt(ws, c, False, "stale_target: test")
 
+        def onrefresh(ws, _n):
+            latest[0] += 1
+            frame(ws, latest[0])
+
         start(ws)
-        d = drain(ws, on_cmd=oncmd)
+        d = drain(ws, on_cmd=oncmd, on_refresh=onrefresh)
         print("同一任务中将 8 改成 3，实际停止次数", len(d["cmd"]), flush=True)
         assert len(d["cmd"]) == 3 and d["last"]["state"] == "stopped"
         return len(d["cmd"])

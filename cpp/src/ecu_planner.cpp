@@ -1669,6 +1669,14 @@ TaskResult run_task_loop(const TaskRequest& req,
                                 return false;
                             }
                             reconsider = true;
+                            if (host.require_new_frame &&
+                                (result.feedback.find("stale_target") != std::string::npos ||
+                                 result.feedback.find("stale_frame") != std::string::npos ||
+                                 result.feedback.find("页面或窗口在思考期间已变化") != std::string::npos ||
+                                 result.feedback.find("画面映射已变化") != std::string::npos ||
+                                 result.feedback.find("不在目标应用的可见窗口内") != std::string::npos)) {
+                                host.require_new_frame(frame->seq);
+                            }
                             failure_detail = result.feedback;
                             turn_feedback.push_back((automatic ? (route == "drive" ? "前台 · " : "后台 · ") : "") + result.feedback);
                             return false;
@@ -1711,6 +1719,9 @@ TaskResult run_task_loop(const TaskRequest& req,
                                 : " [画面未变化，先核对实际效果，勿重复投递]";
                         }
                         turn_feedback.push_back(result.feedback);
+                        if (pcmd.verb == "wait" && host.require_new_frame) {
+                            host.require_new_frame(frame->seq);
+                        }
                         if (setting_checkbox) {
                             pending_checkbox = PendingCheckbox{*setting_checkbox, frame->native_table_id,
                                 frame->target_app, frame->hold_generation, frame->seq, frame->width, frame->height};

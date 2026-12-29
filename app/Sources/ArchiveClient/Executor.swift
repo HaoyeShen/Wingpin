@@ -905,6 +905,7 @@ public final class Executor {
         var safeToVerify: () -> Bool = { true }
         var role: String = kAXTextAreaRole
         var isWebEditor: () -> Bool = { false }
+        var isChromiumAddressBar: () -> Bool = { false }
         var excludesTerminalBreak: (Int) -> Bool = { _ in false }
         var setRange: (NSRange) -> Bool = { _ in false }
         var replacementAttribute: String? {
@@ -912,10 +913,12 @@ public final class Executor {
         }
 
         /// WebKit can accept AXSelectedText and silently leave both the selection
-        /// and the DOM unchanged. Pick one transport *before* writing. Never use
-        /// a whole-value write as a retry or for an ordinary partial selection.
+        /// and the DOM unchanged, and Chromium's macOS omnibox accepts
+        /// AXSelectedText without arming Return navigation. Pick one transport
+        /// *before* writing. Never use a whole-value write as a retry or for an
+        /// ordinary partial selection.
         var fullSelectionAttribute: String? {
-            if isWebEditor(), isSettable(kAXValueAttribute) { return kAXValueAttribute }
+            if (isWebEditor() || isChromiumAddressBar()), isSettable(kAXValueAttribute) { return kAXValueAttribute }
             return replacementAttribute
         }
 
@@ -961,6 +964,30 @@ public final class Executor {
                     ancestor = next.parent
                 }
                 return false
+            }
+            isChromiumAddressBar = {
+                guard role == kAXTextFieldRole,
+                      let bundle = NSRunningApplication(processIdentifier: node.pid)?.bundleIdentifier,
+                      SecureFieldMask.chromiumBrowsers.contains(bundle) else { return false }
+                let sub = node.subrole
+                guard sub.isEmpty || sub == "AXSearchField" else { return false }
+                let identifier = node.string(kAXIdentifierAttribute)
+                let desc = node.string(kAXDescriptionAttribute)
+                let name = (desc?.isEmpty == false ? desc : nil) ?? node.string(kAXTitleAttribute)
+                var ancestors: [String] = []
+                var cur: AXNode? = node
+                for _ in 0..<12 {
+                    guard let parent = cur?.parent else { return false }
+                    let r = parent.role
+                    ancestors.append(r)
+                    if r == "AXWindow" { break }
+                    cur = parent
+                }
+                return BrowserAddressGuard.nativeBar(role: "AXTextField",
+                                                     subrole: sub.isEmpty ? nil : sub,
+                                                     identifier: identifier,
+                                                     name: name,
+                                                     ancestors: ancestors)
             }
             excludesTerminalBreak = { length in
                 guard length > 0,
@@ -1215,7 +1242,7 @@ public final class Executor {
         // editor has no text to preserve, but can still ignore AXSelectedText.
         let entire = NSRange(location: 0, length: before.utf16.count)
         let emptyWeb = range == NSRange(location: 0, length: 0)
-            && ((before.isEmpty && field.isWebEditor() && field.isSettable(kAXValueAttribute))
+            && ((before.isEmpty && (field.isWebEditor() || field.isChromiumAddressBar()) && field.isSettable(kAXValueAttribute))
                 || (before == "\n" && field.hasNoneditableEnd(length: 1)))
         if let range, emptyWeb || (!before.isEmpty && range == entire) {
             let attribute = emptyWeb ? kAXValueAttribute : field.fullSelectionAttribute

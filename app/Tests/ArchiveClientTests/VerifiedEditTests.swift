@@ -194,6 +194,25 @@ extension VerifiedEditTests {
         }
     }
 
+    @Test func chromiumAddressBarUsesAXValueForEmptyAndFullSelection() {
+        for (before, range) in [("", NSRange(location: 0, length: 0)),
+                                ("https://old.example", NSRange(location: 0, length: 19))] {
+            var writes: [(String, String)] = []
+            let ex = Executor(mode: .background, poster: RecordingPoster())
+            ex.axTypeSettleTimeout = 0
+            var field = Executor.AXTextField(
+                readValue: { writes.last?.1 ?? before },
+                isSettable: { $0 == kAXSelectedTextAttribute || $0 == kAXValueAttribute },
+                set: { attr, val in writes.append((attr, val)); return true })
+            field.role = kAXTextFieldRole
+            field.readRange = { range }
+            field.isChromiumAddressBar = { true }
+            let result = ex.axType("https://example.com", field: field, planned: [])
+            #expect(result?.ok == true && result?.via == "ax-value")
+            #expect(writes.count == 1 && writes[0].0 == kAXValueAttribute && writes[0].1 == "https://example.com")
+        }
+    }
+
     @Test func insertWithoutRangeAcceptsCanonicalButNotCompatibilityVariants() {
         verify("AB",nil,"é","Ae\u{301}B",true)
         verify("AB",nil,"e\u{301}","AéB",true)

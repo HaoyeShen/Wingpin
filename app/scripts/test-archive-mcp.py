@@ -79,10 +79,13 @@ def safety_and_budget(binary):
 
     with mcp_session(binary, fixture="wait 1") as (ws, gateway):
         ticket = gateway.call("run_task", text="多轮等待测试", max_turns=12, max_seconds=12)
-        for _ in range(12):
+        for turn in range(12):
             cmd, = receive(ws, "computer.commands")["cmds"]
             assert cmd["line"] == "wait 1"
             send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+            if turn < 11:
+                receive(ws, "media.frame.refresh")
+                frame(ws, cmd["frame_seq"] + 1)
         for _ in range(10):
             event = receive(ws, "task.updated", reject=("computer.commands",))
             if event["state"] != "active":
@@ -209,6 +212,8 @@ def event_driven_feedback(binary):
         assert first["turns"] == 1 and first["state"] == "active"
         pending = gateway.start("task_status", id=task["id"], after_turn=1, wait_ms=4000)
         send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], ok=True)])
+        receive(ws, "media.frame.refresh")
+        frame(ws, cmd["frame_seq"] + 1)
         cmd, = receive(ws, "computer.commands")["cmds"]
         assert gateway.finish(pending, timeout=1)["turns"] == 2
         pending = gateway.start("task_status", id=task["id"], wait_ms=5000)

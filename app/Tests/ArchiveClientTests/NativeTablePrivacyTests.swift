@@ -47,6 +47,15 @@ import Testing
         #expect(role == "AXButton" && subrole == "" && leaf.isEmpty)
         let (_, _, rows) = try check.inspect(.value("AXWindow"), .value("AXStandardWindow"), children: Children.value([1, 2]))
         #expect(rows == [1, 2])
+        for leafRole in ["AXValueIndicator", "AXSplitter", "AXLayoutArea"] {
+            let (r, _, empty) = try check.inspect(.value(leafRole), .absent, children: Children.absent)
+            #expect(r == leafRole && empty.isEmpty)
+        }
+        var genericFailure = AXError.failure
+        let descFail = try #require(AXValueCreate(.axError, &genericFailure))
+        let names: [AnyObject] = ["编辑区" as NSString, descFail, NSNull(), NSNumber(value: 1)]
+        let meta = try check.decodeMetadata(names + ["帮助" as NSString], confirming: false) { _ in nil }
+        #expect(meta.title == "编辑区" && meta.label.isEmpty)
     }
 
     @Test func expiredOrPartiallyTraversedTreeIsNotAPartialTable() throws {

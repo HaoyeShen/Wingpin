@@ -667,6 +667,39 @@ void test_planner_sse_backends() {
     ::unsetenv("DEEPSEEK_BASE_URL");
     ::unsetenv("DEEPSEEK_API_KEY");
 
+    // A safe refusal (e.g. stale_target) and `wait` must both demand a newer frame before the next turn.
+    {
+        MockSSEServer srv;
+        srv.set_script({"press escape", "wait 50", "done \"ok\""});
+        ::setenv("OPENAI_BASE_URL", srv.base_url().c_str(), 1);
+        ::setenv("OPENAI_API_KEY", "fixture", 1);
+        auto request = req;
+        request.provider_spec = "openai:mock-refresh";
+        request.max_turns = 5;
+        auto local = host;
+        int obs = 0;
+        std::vector<uint64_t> refreshed_seqs;
+        local.require_new_frame = [&](uint64_t seq) { refreshed_seqs.push_back(seq); };
+        local.observe = [&](std::string&) {
+            auto frame = snap;
+            frame.seq = ++obs;
+            return std::optional(frame);
+        };
+        int exec_calls = 0;
+        local.execute_line = [&](const std::string& line, const std::string&, const std::string&,
+                                 const ecu::planner::BrowserGuard*) -> ecu::planner::ActionReply {
+            ++exec_calls;
+            if (line == "press escape") return {ecu::planner::ActionReply::State::refused, "stale_target: window_not_in_frame"};
+            return {ecu::planner::ActionReply::State::executed, "wait 50 (ok)", std::nullopt};
+        };
+        std::atomic<bool> cancel{false};
+        const auto response = ecu::planner::run_task_loop(request, local, cancel);
+        assert(response.status == "done" && exec_calls == 2);
+        assert((refreshed_seqs == std::vector<uint64_t>{1, 2}));
+        ::unsetenv("OPENAI_BASE_URL");
+        ::unsetenv("OPENAI_API_KEY");
+    }
+
     // Gemini CLI harness resolution and offline mock execution
     {
         auto gem_cli = ecu::planner::resolve_provider("gemini-cli:gemini-2.5-pro");

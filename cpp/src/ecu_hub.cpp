@@ -2680,7 +2680,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 browser_guard = &*fenced_guard;
             }
             auto res = dispatch_lines(s, one, std::nullopt, needs_table ? expected_table : "", nullptr, 60,
-                                      feedback ? 140 : 0, 0, browser_guard
+                                      feedback ? 320 : 0, 0, browser_guard
                                           ? (browser_guard->kind == planner::BrowserGuard::Kind::fill ? "填写网址" : "按下回车")
                                           : line, "builtin",
                                       "", false, k_open, true, e_out, token.get(), planned_generation, route,

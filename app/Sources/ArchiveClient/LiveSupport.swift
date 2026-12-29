@@ -90,7 +90,9 @@ public enum AXSearch {
                 guard !items.isEmpty || (kind != "AXWebArea" && kind != "AXWindow") else { throw TableFailure.incomplete }
                 return (kind, sub, items)
             case .absent where AXNode.textRoles.contains(kind) || AXNode.pressRoles.contains(kind) ||
-                               kind == "AXStaticText" || kind == "AXImage":
+                               kind == "AXStaticText" || kind == "AXImage" ||
+                               kind == "AXValueIndicator" || kind == "AXSplitter" ||
+                               kind == "AXLayoutArea":
                 return (kind, sub, [])
             default: throw TableFailure.incomplete
             }
@@ -166,9 +168,13 @@ public enum AXSearch {
                 let value = row[i]
                 if CFGetTypeID(value) == AXValueGetTypeID() {
                     var err = AXError.failure
-                    guard AXValueGetValue(value as! AXValue, .axError, &err),
-                          err == .noValue || err == .attributeUnsupported else { throw TableFailure.incomplete }
-                    return nil
+                    guard AXValueGetValue(value as! AXValue, .axError, &err) else { throw TableFailure.incomplete }
+                    if err == .noValue || err == .attributeUnsupported { return nil }
+                    // AppKit/Word controls (e.g. TextEdit AXTextArea, Word AXGroup) consistently
+                    // return AXError.failure (-25200) for optional AXDescription. Keep timeouts,
+                    // permission errors, and slot 4 (kAXEnabledAttribute when confirming) strict.
+                    if i == 1 && err == .failure { return nil }
+                    throw TableFailure.incomplete
                 }
                 // A null slot omits the error class. Require a conclusive read.
                 if CFGetTypeID(value) == CFNullGetTypeID() { return try reread(i) }
