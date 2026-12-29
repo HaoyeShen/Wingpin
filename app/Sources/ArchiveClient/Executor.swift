@@ -866,7 +866,7 @@ public final class Executor {
         case .invalidUIElement:
             return ExecOutcome(ok:false,error:"stale_target",via:"none")
         default:
-            return ExecOutcome(ok:false,error:"press_unconfirmed: check the app before retrying",via:"ax-press",
+            return ExecOutcome(ok:false,error:"press_unconfirmed (AXError \(status.rawValue)): check the app before retrying",via:"ax-press",
                                observed:["status":String(status.rawValue)],cursor:cursor)
         }
     }
@@ -1341,7 +1341,7 @@ public final class Executor {
         case .invalidUIElement:
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         default:
-            return ExecOutcome(ok: false, error: "press_unconfirmed: 请先核对操作结果，避免重复提交。",
+            return ExecOutcome(ok: false, error: "press_unconfirmed (AXError \(status.rawValue)): 请先核对操作结果，避免重复提交。",
                                via: "ax-confirm", postedAt: postedAt, observed: ["status": String(status.rawValue)], planned: planned)
         }
     }

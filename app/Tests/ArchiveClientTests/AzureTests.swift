@@ -209,6 +209,13 @@ import Testing
         #expect(window([]) == nil)
     }
 
+    @Test func axKeyResultIncludesNumericErrorCode() {
+        let outcome = Executor.axKeyResult(.cannotComplete, postedAt: 0, planned: [], summary: [:])
+        #expect(outcome?.ok == false)
+        #expect(outcome?.error?.contains("press_unconfirmed") == true)
+        #expect(outcome?.error?.contains("AXError \(AXError.cannotComplete.rawValue)") == true)
+    }
+
     @Test func videoButtonOnlyAcceptsAnUnmodifiedInteriorClick() {
         let center = CGPoint(x: 124.5, y: 28)
         let bounds = CGRect(x: 90, y: 10, width: 200, height: 150)

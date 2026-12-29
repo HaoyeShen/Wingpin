@@ -239,8 +239,19 @@ public enum Apps {
 
     public static var frontmost: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
-    /// The app that owns the on-screen window under a global point.
+    /// The app that owns the on-screen window or system UI element (Dock,
+    /// menu bar, pop-up menu) under a global point.
     public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> pid_t? {
+        if AXPermission.trusted {
+            var element: AXUIElement?
+            if AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(p.x), Float(p.y), &element) == .success,
+               let element {
+                var pid: pid_t = 0
+                if AXUIElementGetPid(element, &pid) == .success, pid > 0, !excluding.contains(pid) {
+                    return pid
+                }
+            }
+        }
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }

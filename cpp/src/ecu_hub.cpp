@@ -2709,11 +2709,26 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                     return {State::refused, "确认没有发送。仅共享一个应用，请使用窗口内的控件或应用内快捷键。"};
                 return {State::refused, "后台不支持此系统快捷键，确认没有发送。优先用窗口内的控件，确需前台时才用 drive。"};
             }
+            auto sanitize_log_reason = [](std::string_view raw) -> std::string {
+                std::string out;
+                out.reserve(std::min<size_t>(raw.size(), 96));
+                for (size_t i = 0; i < raw.size() && out.size() < 96; ++i) {
+                    if (raw.substr(i).starts_with("http://") || raw.substr(i).starts_with("https://")) break;
+                    const unsigned char c = static_cast<unsigned char>(raw[i]);
+                    if (c == '\n' || c == '\r' || c == '"' || c == '\'') break;
+                    if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
+                }
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                return out.empty() ? std::string("unspecified") : out;
+            };
             if (value->get("safe_refusal") && value->get("safe_refusal")->as_bool()) {
                 const std::string reason = value->get("refusal_reason")
                     ? value->get("refusal_reason")->as_string_or(reply)
                     : reply;
-                std::cerr << "ecu-hub builtin action refused safely\n" << std::flush;
+                const std::string log_code = (value->get("refusal_reason") && value->get("refusal_reason")->is_string())
+                    ? sanitize_log_reason(value->get("refusal_reason")->as_string())
+                    : std::string("unspecified");
+                std::cerr << "ecu-hub builtin action refused safely: " << log_code << "\n" << std::flush;
                 if (reason == "replacement_unsupported") {
                     return {State::refused, "当前控件不支持直接替换，确认没有写入。先核对焦点和选区，再选择可用的编辑方式。不要追加或提交。"};
                 }
@@ -2741,7 +2756,11 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 return {State::refused, "确认没有发送：" + reason + "。请根据最新画面调整操作。"};
             }
             if (!value->get("executed") || !value->get("executed")->as_bool()) {
-                std::cerr << "ecu-hub builtin action interrupted\n" << std::flush;
+                std::string log_code = "unspecified";
+                if (reply.starts_with(line + " (") && reply.ends_with(')')) {
+                    log_code = sanitize_log_reason(std::string_view(reply).substr(line.size() + 2, reply.size() - line.size() - 3));
+                }
+                std::cerr << "ecu-hub builtin action interrupted: " << log_code << "\n" << std::flush;
                 // The command echo can contain user input. Return an
                 // actionable diagnosis without copying typed text into notes.
                 if (reply.ends_with(" (replacement_unverified)"))

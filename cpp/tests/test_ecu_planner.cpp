@@ -784,7 +784,7 @@ void test_compound_macros_and_thinking() {
         run_script("openai:gpt-test", "drive", "fill box", make_frame("Chrome", false),
                    {"click_type 100 200 \"hello\"", "done \"ok\""}, refuse_click, lines, skips, guards);
         assert(lines.size() == 1 && lines[0] == "click 100 200");
-        assert(skips.size() == 1 && skips[0]);
+        assert(skips.size() == 1 && !skips[0]);
     }
     // 2. form_only blocks submits & newlines before ANY action
     {
@@ -809,14 +809,14 @@ void test_compound_macros_and_thinking() {
                               {"click_type_enter 100 200 \"hello\"", "done \"ok\""}, ok_exec, lines, skips, guards);
         assert(res.status == "done" && res.turns == 2);
         assert((lines == std::vector<std::string>{"click 100 200", "type \"hello\"", "press return"}));
-        assert((skips == std::vector<bool>{true, true, false}));
+        assert((skips == std::vector<bool>{false, false, false}));
 
         lines.clear(); skips.clear(); guards.clear();
         res = run_script("openai:gpt-test", "auto", "open example", make_frame("Chrome", false),
                          {"goto_url \"https://example.com\"", "done \"opened\""}, ok_exec, lines, skips, guards);
         assert(res.status == "done" && res.turns == 2);
         assert((lines == std::vector<std::string>{"press cmd+l", "type \"https://example.com\"", "press return"}));
-        assert((skips == std::vector<bool>{true, true, false}));
+        assert((skips == std::vector<bool>{false, false, false}));
 
         lines.clear(); skips.clear(); guards.clear();
         run_script("openai:gpt-test", "drive", "bad url", make_frame("Chrome", false),
@@ -891,6 +891,85 @@ void test_compound_macros_and_thinking() {
         assert(reqs.size() == 2);
         assert(reqs[0].find("\"thinking\":{\"type\":\"disabled\"}") != std::string::npos);
         assert(reqs[1].find("\"thinking\"") == std::string::npos);
+    }
+    // 6. Non-guarded macros abort when prior step reports changed == false
+    {
+        auto no_change_first = [](const std::string& line, const std::string&, const ecu::planner::BrowserGuard*) {
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", false};
+        };
+        for (const auto* cmd : {
+                 "goto_url \"https://example.com\"",
+                 "new_tab_url \"https://example.org\"",
+                 "find_text \"Wingpin\"",
+             }) {
+            std::vector<std::string> lines, guards;
+            std::vector<bool> skips;
+            run_script("openai:gpt-test", "auto", "navigate", make_frame("", false),
+                       {cmd, "done \"ok\""}, no_change_first, lines, skips, guards);
+            assert(lines.size() == 1);
+            assert(skips.size() == 1 && !skips[0]);
+        }
+        auto no_change_type = [](const std::string& line, const std::string&, const ecu::planner::BrowserGuard*) {
+            const bool ch = !line.starts_with("type ");
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", ch};
+        };
+        for (const auto* cmd : {
+                 "click_type_enter 100 200 \"hello\"",
+                 "goto_url \"https://example.com\"",
+                 "new_tab_url \"https://example.org\"",
+             }) {
+            std::vector<std::string> lines, guards;
+            std::vector<bool> skips;
+            run_script("openai:gpt-test", "auto", "search", make_frame("", false),
+                       {cmd, "done \"ok\""}, no_change_type, lines, skips, guards);
+            assert(lines.size() == 2);
+            assert(lines[1].starts_with("type "));
+            assert((skips == std::vector<bool>{false, false}));
+        }
+    }
+    // 7. Screen-mode cmd+l + non-URL search arms awaiting_navigation to block repeat Return
+    {
+        srv.set_script({"press cmd+l", "type \"哔哩哔哩\"", "press return", "press return", "press return", "press return"});
+        std::vector<std::string> lines;
+        ecu::planner::TaskRequest req;
+        req.task_id = 44;
+        req.text = "搜索哔哩哔哩";
+        req.provider_spec = "openai:gpt-test";
+        req.mode = "auto";
+        req.max_turns = 7;
+        req.max_consecutive_refusals = 3;
+        req.max_seconds = 10;
+        ecu::planner::PlannerHost host;
+        host.observe = [&](std::string&) -> std::optional<ecu::planner::FrameSnapshot> {
+            return make_frame("", false);
+        };
+        host.execute_line = [&](const std::string& line, const std::string&, const std::string&, const ecu::planner::BrowserGuard*) {
+            lines.push_back(line);
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
+        };
+        std::atomic<bool> cancel{false};
+        auto res = ecu::planner::run_task_loop(req, host, cancel);
+        assert(res.status == "stopped");
+        assert(std::count(lines.begin(), lines.end(), "press return") == 1);
+    }
+    // 8. No-progress circuit breaker stops repeated no-change clicks & types without leaking typed text
+    {
+        std::vector<std::string> lines, guards;
+        std::vector<bool> skips;
+        auto no_change = [](const std::string& line, const std::string&, const ecu::planner::BrowserGuard*) {
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", false};
+        };
+        auto res = run_script("openai:gpt-test", "auto", "点击按钮", make_frame("", false),
+                              {"click 374 265", "click 374 265", "click 374 265", "click 374 265", "click 374 265"},
+                              no_change, lines, skips, guards);
+        assert(res.status == "stopped" && lines.size() == 3);
+
+        lines.clear(); skips.clear(); guards.clear();
+        res = run_script("openai:gpt-test", "auto", "输入口令", make_frame("", false),
+                         {"type \"secret-token-xyz\"", "type \"secret-token-xyz\"", "type \"secret-token-xyz\"", "type \"secret-token-xyz\""},
+                         no_change, lines, skips, guards);
+        assert(res.status == "stopped" && lines.size() == 3);
+        assert(res.summary.find("secret-token-xyz") == std::string::npos);
     }
 
     ::unsetenv("DEEPSEEK_BASE_URL");
