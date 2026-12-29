@@ -1022,6 +1022,26 @@ void test_compound_macros_and_thinking() {
                          no_change, lines, skips, guards);
         assert(res.status == "stopped" && lines.size() == 3);
         assert(res.summary.find("secret-token-xyz") == std::string::npos);
+
+        // 9. Loading-settle guard defers an immediate duplicate after changed=nullopt and
+        // still trips the 3-attempt breaker if receipts stay indeterminate.
+        lines.clear(); skips.clear(); guards.clear();
+        auto indeterminate = [](const std::string& line, const std::string&, const ecu::planner::BrowserGuard*) {
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", std::nullopt};
+        };
+        const auto t_load = std::chrono::steady_clock::now();
+        res = run_script("openai:gpt-test", "auto", "打开报告", make_frame("", false),
+                         {"click 200 300", "click 200 300", "done \"已打开\""},
+                         indeterminate, lines, skips, guards);
+        const auto load_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_load).count();
+        assert(res.status == "done" && lines.size() == 1 && load_ms >= 500);
+
+        lines.clear(); skips.clear(); guards.clear();
+        res = run_script("openai:gpt-test", "auto", "点击加载按钮", make_frame("", false),
+                         {"click 200 300", "click 200 300", "click 200 300", "click 200 300", "click 200 300"},
+                         indeterminate, lines, skips, guards);
+        assert(res.status == "stopped" && lines.size() == 3);
     }
 
     ::unsetenv("DEEPSEEK_BASE_URL");

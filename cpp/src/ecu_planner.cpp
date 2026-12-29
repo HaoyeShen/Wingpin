@@ -412,7 +412,7 @@ std::string build_system_prompt(int width, int height, const std::string& mode,
         if (mode == "dry-run") {
             ss << "仅模拟，只核对计划和回执，结束用 done \"模拟结果\"，不可声称已改变桌面。\n";
         } else {
-            ss << "回执 ok 仅指已投递。画面未变不等于失败。明确未发送才重新定位换方法。加载或结果不明只回 observe，不重复提交、发送、删除或切换。\n";
+            ss << "回执 ok 表示操作已成功发出，并非执行失败。界面在加载（转圈/白屏/骨架屏/按钮置灰）或画面暂未变化时，先输出 wait 800 或 observe 等待加载，不重复提交、点击、回车、输入或打开。仅在回执明确未发送/被拒，或等待后新图确认无效时，才重新定位或换方法。\n";
 #ifdef __APPLE__
             ss << "控件变化只确认该控件。任务涉及页面跳转、保存或提交时，须单独核对目标页面或完成提示。\n";
 #endif
@@ -1494,6 +1494,8 @@ TaskResult run_task_loop(const TaskRequest& req,
     bool address_bar = false;
     bool awaiting_navigation = false;
     std::string last_no_change_sig;
+    std::string pending_loading_sig;
+    bool last_turn_unchanged_or_loading = false;
     int repeated_no_change = 0;
     auto action_signature = [](const ecu::commands::ParsedCommand& cmd) -> std::pair<std::string, std::string> {
         // Never store or expose raw typed text or URLs in loop summaries.
@@ -1719,6 +1721,10 @@ TaskResult run_task_loop(const TaskRequest& req,
                 ? "上次输入为前台；本轮未标前缀的行仍默认后台，需继续前台时显式加 drive。"
                 : "初始或上次输入为后台。";
         }
+        if (last_turn_unchanged_or_loading || awaiting_navigation) {
+            if (!stream.turn_note.empty()) stream.turn_note += " ";
+            stream.turn_note += "上一步操作已成功投递（并非失败），但画面尚无明显变化或可能仍在加载。先看是否有加载迹象；若在加载或不确定，请输出 wait 800 或 observe 等待，切勿重复刚才的操作。";
+        }
 
         if (observations_in_a_row >= 2) {
             sys_prompt += "连续重看仍未推进。对照完成条件，检查弹窗、焦点、遮挡和滚动位置。"
@@ -1741,6 +1747,16 @@ TaskResult run_task_loop(const TaskRequest& req,
         std::string failure_detail;
         std::vector<std::string> turn_feedback;
         const auto stale = [&] { return host.frame_current && !host.frame_current(); };
+        const auto settle_wait_ms = [&](int ms) {
+            const auto end = std::min(stream.deadline,
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(ms));
+            while (!cancelled.load() && !stale() && std::chrono::steady_clock::now() < end) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    end - std::chrono::steady_clock::now()).count();
+                if (left <= 0) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(25, left)));
+            }
+        };
 
         bool sent_input = false;
         bool saw_turn_action = false;
@@ -1791,8 +1807,17 @@ TaskResult run_task_loop(const TaskRequest& req,
                 if (line == "observe") {
                     reobserve = true;
                     observe_only = !sent_input;
-                    turn_feedback.push_back(sent_input ? "本轮已投递操作，核对更新后的画面。" :
-                                                        "仅重新查看最新共享画面，本轮未发送输入。");
+                    const bool settle = !sent_input && (last_turn_unchanged_or_loading || awaiting_navigation);
+                    if (settle) {
+                        settle_wait_ms(600);
+                        if (host.require_new_frame) host.require_new_frame(frame->seq);
+                        pending_loading_sig.clear();
+                        last_turn_unchanged_or_loading = false;
+                        turn_feedback.push_back("已等待界面加载并重新查看最新画面，本轮未发送输入。");
+                    } else {
+                        turn_feedback.push_back(sent_input ? "本轮已投递操作，核对更新后的画面。" :
+                                                            "仅重新查看最新共享画面，本轮未发送输入。");
+                    }
                     return false;
                 }
                 auto process_primitive = [&](const std::string& prim_line, const std::string& route,
@@ -2034,6 +2059,24 @@ TaskResult run_task_loop(const TaskRequest& req,
                                 ++t.batch_hit;
                             }
                         }
+                        // Never immediately re-dispatch the exact same action after an ok=true
+                        // receipt whose UI has not visibly updated yet; settle once first.
+                        if (!skip_feedback_wait && req.mode != "guide" && req.mode != "dry-run" &&
+                            pcmd.verb != "wait" && !pending_loading_sig.empty()) {
+                            const auto [cur_sig, cur_label] = action_signature(pcmd);
+                            if (cur_sig == pending_loading_sig) {
+                                pending_loading_sig.clear();
+                                last_turn_unchanged_or_loading = false;
+                                settle_wait_ms(600);
+                                if (host.require_new_frame) host.require_new_frame(frame->seq);
+                                reobserve = true;
+                                observe_only = !sent_input;
+                                turn_feedback.push_back(
+                                    "上一步相同操作（" + cur_label +
+                                    "）已成功投递但界面可能仍在加载，已先自动等待并刷新画面，未重复投递。请核对新画面后再决定是否继续。");
+                                return false;
+                            }
+                        }
                         const auto sent = TurnMetrics::Clock::now();
                         const double before_fb = t.fb_ms;
                         auto result = host.execute_line(line, route, table_id, guard ? &*guard : nullptr);
@@ -2102,10 +2145,12 @@ TaskResult run_task_loop(const TaskRequest& req,
                         } else {
                             consecutive_refusals = 0;
                         }
-                        if (sent_input && result.changed) {
-                            if (*result.changed) {
+                        if (sent_input && !skip_feedback_wait && !batch_el_type_skip) {
+                            if (result.changed && *result.changed) {
                                 repeated_no_change = 0;
                                 last_no_change_sig.clear();
+                                pending_loading_sig.clear();
+                                last_turn_unchanged_or_loading = false;
                             } else {
                                 const auto [sig, safe_label] = action_signature(pcmd);
                                 if (sig == last_no_change_sig) ++repeated_no_change;
@@ -2113,8 +2158,11 @@ TaskResult run_task_loop(const TaskRequest& req,
                                     last_no_change_sig = sig;
                                     repeated_no_change = 1;
                                 }
-                                if (repeated_no_change == 2) {
-                                    result.feedback += " [连续 2 次相同操作且画面无变化，请勿重复，改换方式或用 note 说明障碍]";
+                                last_turn_unchanged_or_loading = true;
+                                if (repeated_no_change == 1) {
+                                    pending_loading_sig = sig;
+                                } else if (repeated_no_change == 2) {
+                                    result.feedback += " [已等待并再次尝试相同操作，画面仍未变化；请勿重复，确认未加载后改换方式或用 note 说明障碍]";
                                 } else if (repeated_no_change >= 3) {
                                     no_progress_stop = true;
                                     failure_detail = "连续 3 次重复操作（" + safe_label + "）画面无变化，已暂停。请核对当前焦点和窗口状态后再继续。";
@@ -2123,15 +2171,16 @@ TaskResult run_task_loop(const TaskRequest& req,
                                 }
                             }
                         }
-                        if (sent_input && !skip_feedback_wait && !batch_el_type_skip && !result.changed) result.feedback += " [回执时尚无新画面，核对本轮新图]";
-                        if (sent_input && result.changed && !*result.changed) {
-                            result.feedback += (automatic && !frame->app_only && route == "background" && pcmd.verb == "click")
-                                ? " [画面未变化，先核对实际效果，勿重复后台点击；确认未生效可改用 drive click 或快捷键]"
-                                : " [画面未变化，先核对实际效果，勿重复投递]";
+                        if (sent_input && !skip_feedback_wait && !batch_el_type_skip && !result.changed)
+                            result.feedback += " [已投递成功，并非失败；回执时尚无新画面，界面可能仍在加载，请先 wait 800 或 observe 等待，勿立即重复]";
+                        if (sent_input && !skip_feedback_wait && !batch_el_type_skip && result.changed && !*result.changed && repeated_no_change == 1) {
+                            result.feedback += " [已投递成功，并非失败；画面暂未变化（可能仍在加载/过渡），请先 wait 800 或 observe 等待并核对，切勿立即重复同一操作]";
                         }
                         turn_feedback.push_back(result.feedback);
-                        if (pcmd.verb == "wait" && host.require_new_frame) {
-                            host.require_new_frame(frame->seq);
+                        if (pcmd.verb == "wait") {
+                            pending_loading_sig.clear();
+                            last_turn_unchanged_or_loading = false;
+                            if (host.require_new_frame) host.require_new_frame(frame->seq);
                         }
                         if (setting_checkbox) {
                             pending_checkbox = PendingCheckbox{*setting_checkbox, frame->native_table_id,
