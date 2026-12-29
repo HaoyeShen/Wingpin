@@ -852,14 +852,13 @@ void test_compound_macros() {
             const bool sf = std::exchange(next_skip, false);
             skip_flags.push_back(sf);
             lines.push_back(line);
-            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)",
-                                             sf ? std::nullopt : std::optional<bool>(true)};
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
         };
         std::atomic<bool> cancel{false};
         auto res = ecu::planner::run_task_loop(req, host, cancel);
         assert(res.status == "done" && res.turns == 2);
         assert(lines.size() == 3 && skip_flags.size() == 3);
-        assert(skip_flags[0] && skip_flags[1] && !skip_flags[2]);
+        assert(!skip_flags[0] && !skip_flags[1] && !skip_flags[2]);
     }
     // 4. new_tab_url & find_text & replace_text expand cleanly and preserve promoted route
     {
@@ -887,6 +886,83 @@ void test_compound_macros() {
         assert(res.status == "done" && lines.size() == 1 && lines[0] == "open \"notepad\"" && modes[0] == "drive");
     }
 #endif
+    // 6. Non-guarded macros abort when prior step reports changed == false
+    {
+        auto no_change_first = [](const std::string& line, const std::string&) {
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", false};
+        };
+        for (const auto* cmd : {
+                 "goto_url \"https://example.com\"",
+                 "new_tab_url \"https://example.org\"",
+                 "find_text \"Wingpin\"",
+             }) {
+            std::vector<std::string> lines, modes;
+            run_script("auto", "navigate", false, {cmd, "done \"ok\""}, no_change_first, lines, modes);
+            assert(lines.size() == 1);
+        }
+        auto no_change_type = [](const std::string& line, const std::string&) {
+            const bool ch = !line.starts_with("type ");
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", ch};
+        };
+        for (const auto* cmd : {
+                 "click_type_enter 100 200 \"hello\"",
+                 "goto_url \"https://example.com\"",
+                 "new_tab_url \"https://example.org\"",
+             }) {
+            std::vector<std::string> lines, modes;
+            run_script("auto", "search", false, {cmd, "done \"ok\""}, no_change_type, lines, modes);
+            assert(lines.size() == 2 && lines[1].starts_with("type "));
+        }
+    }
+    // 7. Screen-mode location shortcut + non-URL search arms awaiting_navigation
+    {
+        srv.set_script({
+#ifdef _WIN32
+            "press ctrl+l",
+#else
+            "press cmd+l",
+#endif
+            "type \"哔哩哔哩\"", "press return", "press return", "press return", "press return"});
+        std::vector<std::string> lines;
+        ecu::planner::TaskRequest req;
+        req.task_id = 44;
+        req.text = "搜索哔哩哔哩";
+        req.provider_spec = "openai:gpt-test";
+        req.mode = "auto";
+        req.max_turns = 7;
+        req.max_consecutive_refusals = 3;
+        req.max_seconds = 10;
+        ecu::planner::PlannerHost host;
+        host.observe = [&](std::string&) -> std::optional<ecu::planner::FrameSnapshot> {
+            return ecu::planner::FrameSnapshot{1, 1280, 800, "/9j/4AAQSkZJRg==", "", true, 0, "auto", false, {}, {}, {}, false};
+        };
+        host.execute_line = [&](const std::string& line, const std::string&, const std::string&, const ecu::planner::BrowserGuard*) {
+            lines.push_back(line);
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", true};
+        };
+        std::atomic<bool> cancel{false};
+        auto res = ecu::planner::run_task_loop(req, host, cancel);
+        assert(res.status == "stopped");
+        assert(std::count(lines.begin(), lines.end(), "press return") == 1);
+    }
+    // 8. No-progress circuit breaker stops repeated no-change clicks & types without leaking typed text
+    {
+        auto no_change = [](const std::string& line, const std::string&) {
+            return ecu::planner::ActionReply{ecu::planner::ActionReply::State::executed, line + " (ok)", false};
+        };
+        std::vector<std::string> lines, modes;
+        auto res = run_script("auto", "点击按钮", false,
+                              {"click 374 265", "click 374 265", "click 374 265", "click 374 265"},
+                              no_change, lines, modes);
+        assert(res.status == "stopped" && lines.size() == 3);
+
+        lines.clear(); modes.clear();
+        res = run_script("auto", "输入口令", false,
+                         {"type \"secret-token-xyz\"", "type \"secret-token-xyz\"", "type \"secret-token-xyz\"", "type \"secret-token-xyz\""},
+                         no_change, lines, modes);
+        assert(res.status == "stopped" && lines.size() == 3);
+        assert(res.summary.find("secret-token-xyz") == std::string::npos);
+    }
 }
 
 int main() {

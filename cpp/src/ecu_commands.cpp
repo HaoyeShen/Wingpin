@@ -119,11 +119,12 @@ std::optional<std::pair<std::string, std::string_view>> parse_quoted(std::string
     s = trim(s);
     if (s.empty()) return std::nullopt;
     char quote = '\0';
+    bool smart = false;
     size_t skip = 1;
     if (s.front() == '"' || s.front() == '\'') {
         quote = s.front();
     } else if (s.starts_with("\xE2\x80\x9C")) {  // UTF-8 left double smart quote
-        quote = '"';
+        smart = true;
         skip = 3;
     } else {
         return std::nullopt;
@@ -131,11 +132,11 @@ std::optional<std::pair<std::string, std::string_view>> parse_quoted(std::string
     std::string out;
     size_t i = skip;
     while (i < s.size()) {
-        if (quote == '"' && s.substr(i).starts_with("\xE2\x80\x9D")) {  // right double smart quote
+        if (smart && s.substr(i).starts_with("\xE2\x80\x9D")) {  // right double smart quote
             return std::make_pair(std::move(out), trim(s.substr(i + 3)));
         }
         const char c = s[i++];
-        if (c == quote) {
+        if (!smart && c == quote) {
             return std::make_pair(std::move(out), trim(s.substr(i)));
         }
         if (c == '\\' && i < s.size()) {

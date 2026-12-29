@@ -2718,6 +2718,16 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
                     return ready() || s->privacy_blocked_locked() || stopped();
                 });
             }
+            if (!after_app_launch && !ready() && !s->privacy_blocked_locked() && !stopped() &&
+                steady_clock::now() < deadline) {
+                // Retry one refresh before aborting when heavy apps transiently churn display capture.
+                lock.unlock();
+                s->send_envelope("media.frame.refresh", json::Value::object());
+                lock.lock();
+                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(2200)), [&] {
+                    return ready() || s->privacy_blocked_locked() || stopped();
+                });
+            }
         }
     }
     if (wait_for_frame && prefer_changed && ready() && s->ring.back().changed_rect.empty() &&
@@ -2757,7 +2767,15 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
     const FrameEntry& newest = s->ring.back();
     if (newest.width <= 0 || newest.height <= 0 || newest.raw_jpeg.empty())
         return fail("当前画面或该帧尺寸不完整，已停止以避免使用错误坐标。");
-    if (!ready()) return fail("没有收到操作后的新画面，已停止任务以避免重复操作。");
+    if (!ready()) {
+        std::cerr << "ecu-hub observe timed out: after_app_launch=" << (after_app_launch ? 1 : 0)
+                  << " privacy_blocked=" << (s->privacy_blocked_locked() ? 1 : 0)
+                  << " mode=" << s->capture_mode
+                  << " ring_empty=" << (s->ring.empty() ? 1 : 0)
+                  << " newest_seq=" << (s->ring.empty() ? 0 : s->ring.back().seq)
+                  << " after_seq=" << (after_seq ? *after_seq : 0) << "\n" << std::flush;
+        return fail("没有收到操作后的新画面，已停止任务以避免重复操作。");
+    }
     if (plan) {
         plan->seq = newest.seq;
         plan->geometry_generation = s->geometry_generation.load();
@@ -2997,7 +3015,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                     return {State::refused, "确认没有发送，画面映射已变化，请核对最新画面后继续。"};
                 }
                 if (e_out.starts_with("stale_table")) {
-                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时改用可见目标的像素坐标。"};
+                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时重新观察或暂停，不能猜测坐标。"};
                 }
                 return {State::interrupted, e_out};
             }
@@ -3016,11 +3034,26 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                     return {State::refused, "确认没有发送。仅共享一个应用，请使用窗口内的控件或应用内快捷键。"};
                 return {State::refused, "后台不支持此系统快捷键，确认没有发送。优先用窗口内的控件，确需前台时才用 drive。"};
             }
+            auto sanitize_log_reason = [](std::string_view raw) -> std::string {
+                std::string out;
+                out.reserve(std::min<size_t>(raw.size(), 96));
+                for (size_t i = 0; i < raw.size() && out.size() < 96; ++i) {
+                    if (raw.substr(i).starts_with("http://") || raw.substr(i).starts_with("https://")) break;
+                    const unsigned char c = static_cast<unsigned char>(raw[i]);
+                    if (c == '\n' || c == '\r' || c == '"' || c == '\'') break;
+                    if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
+                }
+                while (!out.empty() && out.back() == ' ') out.pop_back();
+                return out.empty() ? std::string("unspecified") : out;
+            };
             if (value->get("safe_refusal") && value->get("safe_refusal")->as_bool()) {
                 const std::string reason = value->get("refusal_reason")
                     ? value->get("refusal_reason")->as_string_or(reply)
                     : reply;
-                std::cerr << "ecu-hub builtin action refused safely\n" << std::flush;
+                const std::string log_code = (value->get("refusal_reason") && value->get("refusal_reason")->is_string())
+                    ? sanitize_log_reason(value->get("refusal_reason")->as_string())
+                    : std::string("unspecified");
+                std::cerr << "ecu-hub builtin action refused safely: " << log_code << "\n" << std::flush;
                 if (reason == "replacement_unsupported") {
                     return {State::refused, "当前控件不支持直接替换，确认没有写入。先核对焦点和选区，再选择可用的编辑方式。不要追加或提交。"};
                 }
@@ -3048,7 +3081,11 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 return {State::refused, "确认没有发送：" + reason + "。请根据最新画面调整操作。"};
             }
             if (!value->get("executed") || !value->get("executed")->as_bool()) {
-                std::cerr << "ecu-hub builtin action interrupted\n" << std::flush;
+                std::string log_code = "unspecified";
+                if (reply.starts_with(line + " (") && reply.ends_with(')')) {
+                    log_code = sanitize_log_reason(std::string_view(reply).substr(line.size() + 2, reply.size() - line.size() - 3));
+                }
+                std::cerr << "ecu-hub builtin action interrupted: " << log_code << "\n" << std::flush;
                 // The command echo can contain user input. Return an
                 // actionable diagnosis without copying typed text into notes.
                 if (reply.ends_with(" (replacement_unverified)"))
@@ -3579,6 +3616,8 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                    err.starts_with("open_invalid_url") ||
                    err == "unknown key" ||
                    err == "invalid_key_operation" ||
+                   err == "modifier_combo_requires_drive" ||
+                   err == "chromium_background_click_unsupported" ||
                    err == "shortcut escapes the shared display";
         };
         auto record_failure = [&](const PreparedCmd& p, const json::Value& r) {

@@ -61,6 +61,7 @@ class WindowExecutor {
 public:
     void set_target(HWND hwnd, DWORD expected_pid = 0);
     void set_arbiter(InputArbiter* arbiter);
+    void set_auto_drive_allowed(bool allowed);
     void set_display_scope(HMONITOR monitor, const RECT& bounds = {},
                            std::function<bool()> authorized_desktop = {});
 
@@ -98,6 +99,7 @@ private:
     RECT display_bounds_{};
     std::function<bool()> authorized_desktop_;
     InputArbiter* arbiter_ = nullptr;
+    bool auto_drive_allowed_ = false;
     mutable std::mutex keys_mutex_;
     std::vector<HeldKeys> held_;
 };

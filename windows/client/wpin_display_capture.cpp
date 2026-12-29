@@ -294,9 +294,28 @@ bool collect(const RECT& display, std::vector<Window>& windows, const std::vecto
     return EnumWindows(collect_window, reinterpret_cast<LPARAM>(&scan)) != FALSE;
 }
 
+bool is_transient_mask_error(const std::string& detail) {
+    return detail == "invalid_hwnd" || detail == "window_rect_failed" || detail == "window_geometry_changed";
+}
+
+void log_mask_failure_once(const char* stage, HWND hwnd, const std::string& detail) {
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+    wchar_t wcls[64]{};
+    char cls[64] = "unknown";
+    if (hwnd && GetClassNameW(hwnd, wcls, static_cast<int>(std::size(wcls))) > 0) {
+        WideCharToMultiByte(CP_UTF8, 0, wcls, -1, cls, static_cast<int>(std::size(cls)), nullptr, nullptr);
+    }
+    std::fprintf(stderr, "wpin display mask failure stage=%s class=%s err=%s\n",
+                 stage ? stage : "unknown", cls, detail.empty() ? "unknown" : detail.c_str());
+    std::fflush(stderr);
+}
+
 bool gather_masks(const RECT& display, const std::vector<Window>& windows, std::vector<RECT>& out,
-                  std::atomic<uint32_t>* window_index_for_test) {
+                  std::atomic<uint32_t>* window_index_for_test, std::string& out_detail, HWND* out_failed_hwnd) {
     out.clear();
+    out_detail.clear();
+    if (out_failed_hwnd) *out_failed_hwnd = nullptr;
     std::vector<MaskRect> local;
     std::string detail;
     uint32_t window_index = 0;
@@ -305,14 +324,25 @@ bool gather_masks(const RECT& display, const std::vector<Window>& windows, std::
         if (window.owned) {
             out.push_back(window.extent);
         } else {
-            if (!find_password_masks(window.identity.hwnd, local, detail)) return false;
+            if (!find_password_masks(window.identity.hwnd, local, detail)) {
+                out_detail = detail;
+                if (out_failed_hwnd) *out_failed_hwnd = window.identity.hwnd;
+                return false;
+            }
             for (auto mask : local) {
-                if (mask.w <= 0 || mask.h <= 0) return false;
+                if (mask.w <= 0 || mask.h <= 0) {
+                    out_detail = "invalid_mask_rect";
+                    if (out_failed_hwnd) *out_failed_hwnd = window.identity.hwnd;
+                    return false;
+                }
                 const auto clipped = bounded_mask(display, window.identity.bounds, mask, 4);
                 if (!IsRectEmpty(&clipped)) out.push_back(clipped);
             }
         }
-        if (out.size() > mask_limit) return false;
+        if (out.size() > mask_limit) {
+            out_detail = "mask_limit_exceeded";
+            return false;
+        }
     }
     const auto key = [](const RECT& r) { return std::tie(r.left, r.top, r.right, r.bottom); };
     std::sort(out.begin(), out.end(), [&](const RECT& a, const RECT& b) { return key(a) < key(b); });
@@ -809,6 +839,7 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
     std::chrono::steady_clock::time_point pixels_started{};
     std::chrono::steady_clock::time_point pixels_finished{};
     const char* race_reason = nullptr;
+    const auto retry_deadline = preflight_started + std::chrono::milliseconds(750);
     uia_guard::set_multi_window_mode(true);
     for (int attempt = 0; attempt < 8; ++attempt) {
         race_reason = nullptr;
@@ -821,55 +852,73 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
         record_stage("collect_initial_windows");
         if (!collect(display, initial, overlays)) return hold("display_window_enumeration_failed");
         record_stage("scan_pre_capture_masks");
-        if (!gather_masks(display, initial, masks, window_index_for_test))
-            return hold("display_window_privacy_check_failed");
-        RECT checked{};
-        record_stage("recheck_before_pixels");
-        if (const auto* reason = target_failure(checked)) return hold(reason);
-        if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
-        if (!collect(display, before_pixels, overlays)) return hold("display_pre_capture_window_enumeration_failed");
-        if (const auto* reason = window_change_reason(window_change(initial, before_pixels), WindowCheck::before_pixels)) {
-            race_reason = reason;
-        } else {
-            input_order_confirmed = collect_z_order(before_pixels, before_order);
-            record_stage("capture_pixels");
-            pixels_started = capture_detail::Clock::now();
-            captured_s = 0.0;
-            captured_pixels = nullptr;
-            used_dxgi = impl_->dxgi.copy(impl_->target, display, captured_s, captured_pixels);
-            if (!used_dxgi) {
-                if (!impl_->bitmap.copy(display, captured_s)) return hold("display_capture_failed");
-                captured_pixels = impl_->bitmap.pixels;
+        std::string mask_err;
+        HWND failed_hwnd = nullptr;
+        if (!gather_masks(display, initial, masks, window_index_for_test, mask_err, &failed_hwnd)) {
+            if (is_transient_mask_error(mask_err)) {
+                race_reason = "display_window_masks_changed";
+            } else {
+                log_mask_failure_once("pre", failed_hwnd, mask_err);
+                return hold("display_window_privacy_check_failed");
             }
-            pixels_finished = capture_detail::Clock::now();
-            record_stage("recheck_after_pixels");
-            if (!collect(display, observed, overlays)) return hold("display_post_capture_window_enumeration_failed");
-            if (const auto* reason = window_change_reason(window_change(initial, observed), WindowCheck::after_pixels)) {
+        }
+        if (!race_reason) {
+            RECT checked{};
+            record_stage("recheck_before_pixels");
+            if (const auto* reason = target_failure(checked)) return hold(reason);
+            if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
+            if (!collect(display, before_pixels, overlays)) return hold("display_pre_capture_window_enumeration_failed");
+            if (const auto* reason = window_change_reason(window_change(initial, before_pixels), WindowCheck::before_pixels)) {
                 race_reason = reason;
             } else {
-                input_order_confirmed = input_order_confirmed && collect_z_order(observed, observed_order) &&
-                                        same_window_order(before_order, observed_order);
-                if (const auto* reason = target_failure(checked)) return hold(reason);
-                if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
-                record_stage("scan_post_capture_masks");
-                if (!gather_masks(display, observed, observed_masks, window_index_for_test))
-                    return hold("display_post_capture_window_privacy_check_failed");
-                record_stage("validate_masks_and_windows");
-                if (!collect(display, observed, overlays)) return hold("display_post_mask_window_enumeration_failed");
-                if (const auto* reason = window_change_reason(window_change(initial, observed), WindowCheck::after_masks)) {
+                input_order_confirmed = collect_z_order(before_pixels, before_order);
+                record_stage("capture_pixels");
+                pixels_started = capture_detail::Clock::now();
+                captured_s = 0.0;
+                captured_pixels = nullptr;
+                used_dxgi = impl_->dxgi.copy(impl_->target, display, captured_s, captured_pixels);
+                if (!used_dxgi) {
+                    if (!impl_->bitmap.copy(display, captured_s)) return hold("display_capture_failed");
+                    captured_pixels = impl_->bitmap.pixels;
+                }
+                pixels_finished = capture_detail::Clock::now();
+                record_stage("recheck_after_pixels");
+                if (!collect(display, observed, overlays)) return hold("display_post_capture_window_enumeration_failed");
+                if (const auto* reason = window_change_reason(window_change(initial, observed), WindowCheck::after_pixels)) {
                     race_reason = reason;
-                } else if (!std::ranges::equal(masks, observed_masks, [](const auto& a, const auto& b) { return EqualRect(&a, &b); })) {
-                    race_reason = "display_window_masks_changed";
                 } else {
                     input_order_confirmed = input_order_confirmed && collect_z_order(observed, observed_order) &&
                                             same_window_order(before_order, observed_order);
                     if (const auto* reason = target_failure(checked)) return hold(reason);
                     if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
-                    break;
+                    record_stage("scan_post_capture_masks");
+                    if (!gather_masks(display, observed, observed_masks, window_index_for_test, mask_err, &failed_hwnd)) {
+                        if (is_transient_mask_error(mask_err)) {
+                            race_reason = "display_window_masks_changed";
+                        } else {
+                            log_mask_failure_once("post", failed_hwnd, mask_err);
+                            return hold("display_post_capture_window_privacy_check_failed");
+                        }
+                    } else {
+                        record_stage("validate_masks_and_windows");
+                        if (!collect(display, observed, overlays)) return hold("display_post_mask_window_enumeration_failed");
+                        if (const auto* reason = window_change_reason(window_change(initial, observed), WindowCheck::after_masks)) {
+                            race_reason = reason;
+                        } else if (!std::ranges::equal(masks, observed_masks, [](const auto& a, const auto& b) { return EqualRect(&a, &b); })) {
+                            race_reason = "display_window_masks_changed";
+                        } else {
+                            input_order_confirmed = input_order_confirmed && collect_z_order(observed, observed_order) &&
+                                                    same_window_order(before_order, observed_order);
+                            if (const auto* reason = target_failure(checked)) return hold(reason);
+                            if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
+                            break;
+                        }
+                    }
                 }
             }
         }
-        if (race_reason && is_transient_display_race(race_reason) && attempt < 7) {
+        if (race_reason && is_transient_display_race(race_reason) && attempt < 7 &&
+            capture_detail::Clock::now() < retry_deadline) {
             static constexpr DWORD kBackoffMs[] = {6, 8, 10, 12, 16, 16, 16};
             record_stage("retry_window_change");
             Sleep(kBackoffMs[attempt]);

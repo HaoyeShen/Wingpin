@@ -703,11 +703,20 @@ struct ClientSession::Impl {
                 std::lock_guard lock(mu);
                 display_capture_last_transient = reason;
             }
-            if (transient_race && transient_hold_streak < 30) {
+            if (transient_race && transient_hold_streak < 48) {
                 ++transient_hold_streak;
+                if (transient_hold_streak == 1 || transient_hold_streak == 10 || transient_hold_streak == 25 ||
+                    transient_hold_streak == 48) {
+                    std::fprintf(stderr, "wpin display transient race streak=%d reason=%s\n",
+                                 transient_hold_streak, reason.c_str());
+                    std::fflush(stderr);
+                }
                 if (force) pending_forced_frame.store(true);
                 return FrameResult::unavailable;
             }
+            std::fprintf(stderr, "wpin capture held reason=%s streak=%d\n",
+                         reason.c_str(), transient_hold_streak);
+            std::fflush(stderr);
             bool state_changed = false;
             {
                 std::lock_guard lock(mu);
@@ -1223,7 +1232,8 @@ struct ClientSession::Impl {
             };
             const bool eligible = !paused.load() && !arbiter.is_stopped() && !hold && target_is_available() &&
                                   (mode != InputMode::Drive || can_drive);
-            const bool driving = eligible && mode == InputMode::Drive;
+            const bool driving = eligible && (mode == InputMode::Drive || (mode == InputMode::Auto && can_drive));
+            executor.set_auto_drive_allowed(can_drive);
             if (driving) arbiter.arm_takeover_detection(true);
             if (!eligible) {
                 r = {false, true, "none", "paused_or_stopped"};
@@ -1283,6 +1293,7 @@ struct ClientSession::Impl {
                 r = {true, false, "none", "waited"};
             }
 
+            executor.set_auto_drive_allowed(false);
             if (driving && executor.held_keys().empty()) arbiter.arm_takeover_detection(false);
             ecu::json::Value rv = ecu::json::Value::object();
             rv["cmd_id"] = cid;
@@ -1362,16 +1373,67 @@ struct ClientSession::Impl {
                 resp["native_windows"] = std::move(arr);
             } else {
                 HWND query_hwnd = target;
-                if (display && (!query_hwnd || !IsWindow(query_hwnd))) query_hwnd = GetForegroundWindow();
-                last_controls = query_controls(query_hwnd, 120);
-                resp["table"] = last_controls.table_id;
+                std::optional<FrameMapping> frame_snap;
+                uint64_t frame_seq_out = 0;
+                {
+                    std::lock_guard lock(mu);
+                    frame_seq_out = last_seq;
+                    if (display && !sent_frames.empty()) frame_snap = sent_frames.back();
+                }
                 ecu::json::Value arr = ecu::json::Value::array();
-                for (const auto& c : last_controls.controls) arr.as_array().push_back(control_to_json(c));
+                if (display) {
+                    if (!query_hwnd || !IsWindow(query_hwnd)) query_hwnd = GetForegroundWindow();
+                    std::string reason;
+                    const bool valid_frame = frame_snap.has_value() && frame_snap->width > 0 && frame_snap->height > 0 &&
+                                             frame_snap->bounds.right > frame_snap->bounds.left &&
+                                             frame_snap->bounds.bottom > frame_snap->bounds.top;
+                    if (!valid_frame || !observed_display_window(*frame_snap, query_hwnd)) {
+                        last_controls = {};
+                        last_controls.table_id = "tbl_w_empty";
+                        last_controls.error = "display_window_unavailable";
+                    } else if (!InputArbiter::can_send_display_input_to(query_hwnd, reason)) {
+                        last_controls = {};
+                        last_controls.table_id = "tbl_w_empty";
+                        last_controls.error = reason;
+                    } else {
+                        last_controls = query_controls(query_hwnd, 120);
+                        frame_seq_out = frame_snap->seq;
+                        RECT wr{};
+                        if (last_controls.error.empty() && GetWindowRect(query_hwnd, &wr)) {
+                            const int64_t bw = frame_snap->bounds.right - frame_snap->bounds.left;
+                            const int64_t bh = frame_snap->bounds.bottom - frame_snap->bounds.top;
+                            for (const auto& c : last_controls.controls) {
+                                const RECT screen_rc{wr.left + c.x, wr.top + c.y,
+                                                     wr.left + c.x + c.w, wr.top + c.y + c.h};
+                                RECT clipped{};
+                                if (!IntersectRect(&clipped, &screen_rc, &frame_snap->bounds)) continue;
+                                NativeControl mapped = c;
+                                mapped.x = static_cast<int>((static_cast<int64_t>(clipped.left) - frame_snap->bounds.left) * frame_snap->width / bw);
+                                mapped.y = static_cast<int>((static_cast<int64_t>(clipped.top) - frame_snap->bounds.top) * frame_snap->height / bh);
+                                const int right = static_cast<int>((static_cast<int64_t>(clipped.right) - frame_snap->bounds.left) * frame_snap->width / bw);
+                                const int bottom = static_cast<int>((static_cast<int64_t>(clipped.bottom) - frame_snap->bounds.top) * frame_snap->height / bh);
+                                mapped.w = right - mapped.x;
+                                mapped.h = bottom - mapped.y;
+                                if (mapped.w < 1 || mapped.h < 1) continue;
+                                const bool masked = std::any_of(frame_snap->masks.begin(), frame_snap->masks.end(), [&](const auto& m) {
+                                    return mapped.x < m.x + m.w && mapped.x + mapped.w > m.x &&
+                                           mapped.y < m.y + m.h && mapped.y + mapped.h > m.y;
+                                });
+                                if (masked) continue;
+                                arr.as_array().push_back(control_to_json(mapped));
+                            }
+                        }
+                    }
+                } else {
+                    last_controls = query_controls(query_hwnd, 120);
+                    for (const auto& c : last_controls.controls) arr.as_array().push_back(control_to_json(c));
+                }
+                resp["table"] = last_controls.table_id;
                 resp["selected_window"] = ecu::json::Value::Object{
                     {"id", static_cast<int64_t>(reinterpret_cast<uintptr_t>(query_hwnd) & 0xFFFFFFFFULL)}};
                 resp["native_table"] = ecu::json::Value::Object{
                     {"table", last_controls.table_id},
-                    {"frame_seq", static_cast<int64_t>(last_seq)},
+                    {"frame_seq", static_cast<int64_t>(frame_seq_out)},
                     {"elements", arr}};
                 resp["elements"] = std::move(arr);
                 if (!last_controls.error.empty()) resp["error"] = last_controls.error;
@@ -1672,10 +1734,11 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
                             active_input_retry = false;
                         }
                     }
-                } else if (display && force && impl_->transient_hold_streak > 0 && transient_retries < 12 &&
+                } else if (display && force && impl_->transient_hold_streak > 0 && transient_retries < 32 &&
                            !impl_->paused.load() && !impl_->arbiter.is_stopped()) {
+                    const int wait_ms = std::min(30, 8 + transient_retries * 2);
                     ++transient_retries;
-                    follow_up = capture_finished + std::chrono::milliseconds(8);
+                    follow_up = capture_finished + std::chrono::milliseconds(wait_ms);
                     follow_up_requested_s = schedule.forced_requested_s;
                 }
             }

@@ -57,6 +57,18 @@ int main() {
     assert(typed && std::get<ecu::commands::ParsedCommand>(*typed).verb == "type");
     assert(std::get<ecu::commands::ParsedCommand>(*typed).args.get("text")->as_string() == "https://example.org");
 
+    // ASCII double quotes and UTF-8 smart double quotes must not cross-close.
+    auto smart_done = ecu::commands::parse_line("done \"已在 WPS 输入“测试”完成\"");
+    assert(smart_done && std::holds_alternative<ecu::commands::ParsedCommand>(*smart_done));
+    assert(std::get<ecu::commands::ParsedCommand>(*smart_done).args["text"].as_string() == "已在 WPS 输入“测试”完成");
+    auto smart_type = ecu::commands::parse_line("type \"他说“你好”再见\"");
+    assert(smart_type && std::holds_alternative<ecu::commands::ParsedCommand>(*smart_type));
+    assert(std::get<ecu::commands::ParsedCommand>(*smart_type).args["text"].as_string() == "他说“你好”再见");
+    auto smart_mismatch = ecu::commands::parse_line("type \"abc”");
+    assert(smart_mismatch && std::holds_alternative<ecu::commands::ParseError>(*smart_mismatch));
+    auto smart_open_mismatch = ecu::commands::parse_line("type “abc\"");
+    assert(smart_open_mismatch && std::holds_alternative<ecu::commands::ParseError>(*smart_open_mismatch));
+
     auto p3 = ecu::commands::parse_line("type #12 \"hello\\nworld\"");
     assert(p3 && std::holds_alternative<ecu::commands::ParsedCommand>(*p3));
     auto c3 = std::get<ecu::commands::ParsedCommand>(*p3);

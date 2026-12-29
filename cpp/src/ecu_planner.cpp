@@ -1130,6 +1130,7 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
                             } else err = "收到未知结束状态，本轮未执行。";
                             return false;
                         }
+                        if (finish == "stop") stream_complete = true;
                         if (delta && delta->is_object()) {
                             if (const auto* c = delta->get("content"); c && c->is_string()) {
                                 received_content = received_content || !c->as_string().empty();
@@ -1312,6 +1313,45 @@ TaskResult run_task_loop(const TaskRequest& req,
     res.form_only = form_only;
     bool address_bar = false;
     bool awaiting_navigation = false;
+    std::string last_no_change_sig;
+    int repeated_no_change = 0;
+    auto action_signature = [](const ecu::commands::ParsedCommand& cmd) -> std::pair<std::string, std::string> {
+        // Never store or expose raw typed text or URLs in loop summaries.
+        if (cmd.verb == "type" || cmd.verb == "el_type") {
+            const auto* tv = cmd.args.get("text");
+            const std::string t = tv ? tv->as_string_or("") : "";
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char c : t) { h ^= c; h *= 1099511628211ULL; }
+            return {cmd.verb + ":" + std::to_string(t.size()) + ":" + std::to_string(h),
+                    cmd.verb == "el_type" ? "控件输入" : "文本输入"};
+        }
+        if (cmd.verb == "click" || cmd.verb == "double" || cmd.verb == "move" || cmd.verb == "scroll") {
+            const int64_t x = cmd.args.get("x") ? cmd.args.get("x")->as_int() : 0;
+            const int64_t y = cmd.args.get("y") ? cmd.args.get("y")->as_int() : 0;
+            const std::string btn = cmd.args.get("button") ? cmd.args.get("button")->as_string_or("left") : "left";
+            const int64_t cnt = cmd.args.get("count") ? cmd.args.get("count")->as_int() : 1;
+            return {cmd.verb + ":" + std::to_string(x / 4) + ":" + std::to_string(y / 4) + ":" + btn + ":" + std::to_string(cnt),
+                    cmd.verb + " " + std::to_string(x) + " " + std::to_string(y)};
+        }
+        if (cmd.verb == "press" || cmd.verb == "hold") {
+            std::string ks;
+            if (const auto* arr = cmd.args.get("keys"); arr && arr->is_array()) {
+                for (const auto& k : arr->as_array()) {
+                    if (!ks.empty()) ks.push_back('+');
+                    ks += k.as_string_or("");
+                }
+            } else if (const auto* k = cmd.args.get("key")) {
+                ks = k->as_string_or("");
+            }
+            return {cmd.verb + ":" + ks, cmd.verb + " " + ks};
+        }
+        if (cmd.verb == "el_press" || cmd.verb == "el_focus") {
+            const int64_t n = cmd.args.get("n") ? cmd.args.get("n")->as_int() : 0;
+            const std::string lbl = cmd.verb + " #" + std::to_string(n);
+            return {lbl, lbl};
+        }
+        return {cmd.verb, cmd.verb};
+    };
     int observations_in_a_row = 0;
     while (!cancelled.load()) {
         if (req.max_turns > 0 && res.turns >= req.max_turns) {
@@ -1422,6 +1462,7 @@ TaskResult run_task_loop(const TaskRequest& req,
         bool reobserve = false;
         bool observe_only = false;
         bool interrupted = false;
+        bool no_progress_stop = false;
         std::string considered;
         std::string finish_text;
         std::string spoken_result;
@@ -1460,7 +1501,8 @@ TaskResult run_task_loop(const TaskRequest& req,
                 }
                 auto process_primitive = [&](const std::string& prim_line, std::string& active_route,
                                              bool was_explicit_route, bool allow_browser_chain,
-                                             bool allow_submit_chain, bool skip_feedback_wait) -> bool {
+                                             bool allow_submit_chain, bool skip_feedback_wait,
+                                             std::optional<bool>* step_changed_out = nullptr) -> bool {
                     if (cancelled.load() || stream.expired() || stale() || got_done || got_note ||
                         reconsider || reobserve || interrupted) return false;
                     std::string route = active_route;
@@ -1608,12 +1650,34 @@ TaskResult run_task_loop(const TaskRequest& req,
                         }
                         if (result.state == ActionReply::State::executed && req.mode != "guide" &&
                             req.mode != "dry-run" && pcmd.verb != "wait") sent_input = true;
+                        if (step_changed_out) *step_changed_out = result.changed;
                         if (automatic) {
                             result.feedback = (route == "drive" ? "前台 · " : "后台 · ") + result.feedback;
                             consecutive_refusals = 0;
                             if (result.changed && *result.changed) result.feedback += " [画面已变化]";
                         } else {
                             consecutive_refusals = 0;
+                        }
+                        if (sent_input && result.changed) {
+                            if (*result.changed) {
+                                repeated_no_change = 0;
+                                last_no_change_sig.clear();
+                            } else {
+                                const auto [sig, safe_label] = action_signature(pcmd);
+                                if (sig == last_no_change_sig) ++repeated_no_change;
+                                else {
+                                    last_no_change_sig = sig;
+                                    repeated_no_change = 1;
+                                }
+                                if (repeated_no_change == 2) {
+                                    result.feedback += " [连续 2 次相同操作且画面无变化，请勿重复，改换方式或用 note 说明障碍]";
+                                } else if (repeated_no_change >= 3) {
+                                    no_progress_stop = true;
+                                    failure_detail = "连续 3 次重复操作（" + safe_label + "）画面无变化，已暂停。请核对当前焦点和窗口状态后再继续。";
+                                    turn_feedback.push_back(failure_detail);
+                                    return false;
+                                }
+                            }
                         }
                         if (sent_input && !skip_feedback_wait && !result.changed) result.feedback += " [回执时尚无新画面，核对本轮新图]";
                         if (sent_input && result.changed && !*result.changed) {
@@ -1627,9 +1691,16 @@ TaskResult run_task_loop(const TaskRequest& req,
                                 reobserve = true;
                                 return false;
                             }
+                            const bool esc_key = keys && keys->is_array() && std::any_of(keys->as_array().begin(), keys->as_array().end(),
+                                [](const Value& k) { return k.as_string_or("") == "escape"; });
+                            if (pcmd.verb == "click" || pcmd.verb == "double" || pcmd.verb == "drag" ||
+                                pcmd.verb == "el_press" || esc_key) {
+                                address_bar = false;
+                            }
                             const bool browser = chromium || address_bar || url || new_tab_key;
                             if (location_key || new_tab_key || typed || pcmd.verb == "el_focus") awaiting_navigation = false;
-                            if (((location_key || new_tab_key) && (chromium || !navigation_url.empty() || allow_browser_chain)) || url) address_bar = true;
+                            if (((location_key || new_tab_key) &&
+                                 (chromium || !frame->app_only || !navigation_url.empty() || allow_browser_chain)) || url) address_bar = true;
                             if (skip_feedback_wait && !guarded_route) {
                                 return true;
                             }
@@ -1705,17 +1776,24 @@ TaskResult run_task_loop(const TaskRequest& req,
                     }
                     std::string active_route = route;
                     for (size_t si = 0; si < macro.steps.size(); ++si) {
-                        const bool non_final = !guarded_route && (si + 1 < macro.steps.size());
-                        if (host.set_next_feedback_skip) host.set_next_feedback_skip(non_final);
+                        std::optional<bool> step_changed;
+                        if (host.set_next_feedback_skip) host.set_next_feedback_skip(false);
                         const bool ok = process_primitive(macro.steps[si], active_route, explicit_route,
                                                           macro.allow_browser_chain, macro.allow_submit_chain,
-                                                          non_final);
-                        if (host.set_next_feedback_skip) host.set_next_feedback_skip(false);
+                                                          false, &step_changed);
                         if (!ok) return false;
-                        if (non_final && host.set_next_feedback_skip && !cancelled.load()) {
-                            const int settle_ms = (macro.verb == "new_tab_url" && si == 0) ? 160
-                                : ((macro.verb == "goto_url" || macro.verb == "find_text") && si == 0) ? 50 : 20;
-                            std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
+                        if (!guarded_route && si + 1 < macro.steps.size()) {
+                            const bool check_change =
+                                (si == 0 && (macro.verb == "goto_url" || macro.verb == "new_tab_url" || macro.verb == "find_text")) ||
+                                macro.steps[si + 1] == "press return";
+                            if (check_change && !step_changed.value_or(false)) {
+                                const std::string next_desc = macro.steps[si + 1] == "press return" ? "回车" : "输入";
+                                turn_feedback.push_back(step_changed.has_value()
+                                    ? "上一步画面未变化，已停止后续组合操作（未发送" + next_desc + "），请先核对焦点与内容。"
+                                    : "上一步回执时尚无新画面，已停止后续组合操作（未发送" + next_desc + "），请先核对焦点与内容。");
+                                reobserve = true;
+                                return false;
+                            }
                         }
                     }
                     return !cancelled.load();
@@ -1736,6 +1814,11 @@ TaskResult run_task_loop(const TaskRequest& req,
             res.summary = failure_detail.empty() || failure_detail == "unknown" || failure_detail == "failed"
                 ? "操作被中断或未确认执行结果，已暂停。请核对当前画面后再继续。"
                 : "操作被中断或未确认执行结果（" + failure_detail + "），已暂停。请核对当前画面后再继续。";
+            return res;
+        }
+        if (no_progress_stop) {
+            res.status = "stopped";
+            res.summary = failure_detail;
             return res;
         }
         if (stream.expired()) return timeout();

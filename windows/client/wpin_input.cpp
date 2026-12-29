@@ -130,6 +130,24 @@ bool within_target(HWND hwnd, HWND target, DWORD pid) {
     return hwnd && GetAncestor(hwnd, GA_ROOT) == target && window_pid(hwnd) == pid;
 }
 
+HWND deepest_child_at(HWND root, DWORD pid, POINT screen_pt) {
+    HWND cur = root;
+    for (int depth = 0; depth < 16; ++depth) {
+        POINT local = screen_pt;
+        if (!ScreenToClient(cur, &local)) break;
+        HWND next = ChildWindowFromPointEx(cur, local, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        if (!next || next == cur || !within_target(next, root, pid)) break;
+        cur = next;
+    }
+    return cur;
+}
+
+bool is_chromium_toplevel(HWND hwnd) {
+    wchar_t cls[64]{};
+    return hwnd && GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) > 0 &&
+           _wcsicmp(cls, L"Chrome_WidgetWin_1") == 0;
+}
+
 bool target_point(const RECT& bounds, int x, int y, POINT& pt) {
     if (x < 0 || y < 0 || x >= static_cast<int64_t>(bounds.right) - bounds.left ||
         y >= static_cast<int64_t>(bounds.bottom) - bounds.top) return false;
@@ -372,6 +390,8 @@ HWND WindowExecutor::resolve_bg_keyboard_target() const {
 
 void WindowExecutor::set_arbiter(InputArbiter* arbiter) { arbiter_ = arbiter; }
 
+void WindowExecutor::set_auto_drive_allowed(bool allowed) { auto_drive_allowed_ = allowed; }
+
 void WindowExecutor::set_display_scope(HMONITOR monitor, const RECT& bounds,
                                        std::function<bool()> authorized_desktop) {
     display_scope_ = monitor;
@@ -454,13 +474,13 @@ InputReceipt WindowExecutor::execute_click(int x, int y, const std::string& butt
     POINT point{};
     if (!target_point(bounds, x, y, point)) return {false, false, "none", "point_outside_target"};
     count = std::clamp(count, 1, 3);
-    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
+    if (mode == InputMode::Auto && auto_drive_allowed_ && GetForegroundWindow() == target_) mode = InputMode::Drive;
 
     if (mode == InputMode::Background || mode == InputMode::Auto) {
-        POINT client_pt = point;
-        if (!ScreenToClient(target_, &client_pt)) return {false, false, "none", "stale_target"};
-        HWND dest = ChildWindowFromPointEx(target_, client_pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        HWND dest = deepest_child_at(target_, target_pid_, point);
         if (!dest) dest = target_;
+        if (dest == target_ && is_chromium_toplevel(target_))
+            return {false, false, "none", "chromium_background_click_unsupported"};
         POINT local = point;
         if (!within_target(dest, target_, target_pid_) || !ScreenToClient(dest, &local))
             return {false, false, "none", "stale_target"};
@@ -512,7 +532,7 @@ InputReceipt WindowExecutor::execute_move(int x, int y, InputMode mode) {
     if (!current_target() || !GetWindowRect(target_, &bounds)) return {false, false, "none", "stale_target"};
     POINT point{};
     if (!target_point(bounds, x, y, point)) return {false, false, "none", "point_outside_target"};
-    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
+    if (mode == InputMode::Auto && auto_drive_allowed_ && GetForegroundWindow() == target_) mode = InputMode::Drive;
     const bool background = mode == InputMode::Background || mode == InputMode::Auto;
     if (background) {
         POINT local = point;
@@ -540,7 +560,7 @@ InputReceipt WindowExecutor::execute_drag(int x1, int y1, int x2, int y2, InputM
     POINT start{}, end{};
     if (!target_point(bounds, x1, y1, start) || !target_point(bounds, x2, y2, end))
         return {false, false, "none", "point_outside_target"};
-    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
+    if (mode == InputMode::Auto && auto_drive_allowed_ && GetForegroundWindow() == target_) mode = InputMode::Drive;
     if (mode == InputMode::Drive) {
         std::string reason;
         if (!prepare_drive(true, reason)) return {false, false, "none", reason};
@@ -621,7 +641,7 @@ InputReceipt WindowExecutor::execute_scroll(int x, int y, int dx, int dy, InputM
     if (!current_target() || !GetWindowRect(target_, &bounds)) return {false, false, "none", "stale_target"};
     POINT point{};
     if (!target_point(bounds, x, y, point)) return {false, false, "none", "point_outside_target"};
-    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
+    if (mode == InputMode::Auto && auto_drive_allowed_ && GetForegroundWindow() == target_) mode = InputMode::Drive;
     const auto delta = [](int64_t value) { return std::clamp<int64_t>(value * WHEEL_DELTA, -32768, 32767); };
     if (mode == InputMode::Drive) {
         std::string reason;
@@ -649,14 +669,8 @@ InputReceipt WindowExecutor::execute_scroll(int x, int y, int dx, int dy, InputM
         if (on_pointer_feedback) on_pointer_feedback(static_cast<float>(point.x), static_cast<float>(point.y), false);
         return {true, false, "send_input", "drive scroll sent"};
     }
-    HWND scroll_dest = target_;
-    POINT client_pt = point;
-    if (ScreenToClient(target_, &client_pt)) {
-        if (HWND child = ChildWindowFromPointEx(target_, client_pt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-            child && within_target(child, target_, target_pid_)) {
-            scroll_dest = child;
-        }
-    }
+    HWND scroll_dest = deepest_child_at(target_, target_pid_, point);
+    if (!scroll_dest || !within_target(scroll_dest, target_, target_pid_)) scroll_dest = target_;
     const LPARAM pos = MAKELPARAM(point.x, point.y);
     if ((dy && !PostMessageW(scroll_dest, WM_MOUSEWHEEL, MAKEWPARAM(0, delta(dy)), pos)) ||
         (dx && !PostMessageW(scroll_dest, WM_MOUSEHWHEEL, MAKEWPARAM(0, delta(-static_cast<int64_t>(dx))), pos))) {
@@ -671,7 +685,7 @@ InputReceipt WindowExecutor::execute_type(const std::string& utf8, InputMode mod
     if (mode == InputMode::DryRun || mode == InputMode::Guide) return {true, false, "dry_run", "simulated type"};
     if (!current_target()) return {false, false, "none", "stale_target"};
     const auto text = utf8_to_wide(utf8);
-    if (mode == InputMode::Auto && GetForegroundWindow() == target_) mode = InputMode::Drive;
+    if (mode == InputMode::Auto && auto_drive_allowed_ && GetForegroundWindow() == target_) mode = InputMode::Drive;
     if (mode == InputMode::Background || mode == InputMode::Auto) {
         HWND dest = resolve_bg_keyboard_target();
         if (!within_target(dest, target_, target_pid_)) dest = target_;
@@ -762,7 +776,7 @@ InputReceipt WindowExecutor::execute_key(const std::string& combo, InputMode mod
                        vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
                        vk == VK_LWIN || vk == VK_RWIN;
             });
-            if (GetForegroundWindow() == target_ || has_mod) mode = InputMode::Drive;
+            if (auto_drive_allowed_ && (GetForegroundWindow() == target_ || has_mod)) mode = InputMode::Drive;
         }
     }
     std::string reason;
@@ -833,6 +847,7 @@ InputReceipt WindowExecutor::execute_key(const std::string& combo, InputMode mod
     const auto is_modifier = [](WORD vk) {
         return vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
                vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+               vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
                vk == VK_LWIN || vk == VK_RWIN;
     };
     if (keys.size() > 1 && std::any_of(keys.begin(), keys.end(), is_modifier)) {

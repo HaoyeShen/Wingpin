@@ -412,68 +412,85 @@ ControlSnapshot query_controls(HWND hwnd, int max_items) {
         return snap;
     }
 
-    // Collect UIA controls first (covers Win32, WinForms, WPF, Chrome/Edge, Electron).
+    // Collect UIA controls first using a bounded ControlViewWalker DFS so
+    // huge browser/Electron trees cannot stall the capture or query thread.
     if (IUIAutomation* uia = uia_instance()) {
         ComPtr<IUIAutomationElement> root;
-        if (SUCCEEDED(uia->ElementFromHandle(hwnd, root.GetAddressOf())) && root) {
-            ComPtr<IUIAutomationCondition> cond;
-            if (SUCCEEDED(uia->CreateTrueCondition(cond.GetAddressOf())) && cond) {
-                ComPtr<IUIAutomationElementArray> arr;
-                if (SUCCEEDED(root->FindAll(TreeScope_Descendants, cond.Get(), arr.GetAddressOf())) && arr) {
-                    int len = 0;
-                    arr->get_Length(&len);
-                    snap.inspection_ok = true;
-                    for (int i = 0; i < len && static_cast<int>(snap.controls.size()) < max_items; ++i) {
-                        ComPtr<IUIAutomationElement> el;
-                        if (FAILED(arr->GetElement(i, el.GetAddressOf())) || !el) continue;
-                        BOOL offscreen = FALSE;
-                        el->get_CurrentIsOffscreen(&offscreen);
-                        if (offscreen) continue;
-                        RECT er{};
-                        if (FAILED(el->get_CurrentBoundingRectangle(&er))) continue;
-                        const int ew = er.right - er.left;
-                        const int eh = er.bottom - er.top;
-                        if (ew < 4 || eh < 4) continue;
+        ComPtr<IUIAutomationTreeWalker> walker;
+        if (SUCCEEDED(uia->ElementFromHandle(hwnd, root.GetAddressOf())) && root &&
+            SUCCEEDED(uia->get_ControlViewWalker(walker.GetAddressOf())) && walker) {
+            constexpr int kMaxWalkNodes = 4000;
+            constexpr auto kMaxWalkTime = std::chrono::milliseconds(150);
+            const auto deadline = std::chrono::steady_clock::now() + kMaxWalkTime;
+            std::vector<ComPtr<IUIAutomationElement>> stack;
+            stack.reserve(64);
+            ComPtr<IUIAutomationElement> first_child;
+            if (SUCCEEDED(walker->GetFirstChildElement(root.Get(), first_child.GetAddressOf())) && first_child) {
+                stack.push_back(std::move(first_child));
+            }
+            snap.inspection_ok = true;
+            int visited = 0;
+            while (!stack.empty() && static_cast<int>(snap.controls.size()) < max_items &&
+                   visited < kMaxWalkNodes && std::chrono::steady_clock::now() < deadline) {
+                ComPtr<IUIAutomationElement> el = std::move(stack.back());
+                stack.pop_back();
+                ++visited;
+                // Push next sibling first so DFS visits controls in visual tree order.
+                ComPtr<IUIAutomationElement> sibling;
+                if (SUCCEEDED(walker->GetNextSiblingElement(el.Get(), sibling.GetAddressOf())) && sibling) {
+                    stack.push_back(std::move(sibling));
+                }
+                ComPtr<IUIAutomationElement> child;
+                if (SUCCEEDED(walker->GetFirstChildElement(el.Get(), child.GetAddressOf())) && child) {
+                    stack.push_back(std::move(child));
+                }
 
-                        BOOL is_pw = FALSE;
-                        el->get_CurrentIsPassword(&is_pw);
-                        CONTROLTYPEID ct = 0;
-                        el->get_CurrentControlType(&ct);
-                        BOOL en = TRUE;
-                        el->get_CurrentIsEnabled(&en);
-                        UIA_HWND nhwnd = nullptr;
-                        el->get_CurrentNativeWindowHandle(&nhwnd);
+                BOOL offscreen = FALSE;
+                el->get_CurrentIsOffscreen(&offscreen);
+                if (offscreen) continue;
+                RECT er{};
+                if (FAILED(el->get_CurrentBoundingRectangle(&er))) continue;
+                const int ew = er.right - er.left;
+                const int eh = er.bottom - er.top;
+                if (ew < 4 || eh < 4) continue;
 
-                        NativeControl nc;
-                        nc.n = static_cast<int>(snap.controls.size()) + 1;
-                        nc.password = (is_pw != FALSE);
-                        if (nc.password) snap.has_password_field = true;
-                        nc.role = nc.password ? "AXSecureTextField" : map_control_type(ct);
-                        nc.enabled = (en != FALSE);
-                        nc.x = er.left - wr.left;
-                        nc.y = er.top - wr.top;
-                        nc.w = ew;
-                        nc.h = eh;
-                        nc.control_hwnd = reinterpret_cast<HWND>(nhwnd);
+                BOOL is_pw = FALSE;
+                el->get_CurrentIsPassword(&is_pw);
+                CONTROLTYPEID ct = 0;
+                el->get_CurrentControlType(&ct);
+                BOOL en = TRUE;
+                el->get_CurrentIsEnabled(&en);
+                UIA_HWND nhwnd = nullptr;
+                el->get_CurrentNativeWindowHandle(&nhwnd);
 
-                        BSTR aid = nullptr;
-                        if (SUCCEEDED(el->get_CurrentAutomationId(&aid)) && aid) {
-                            nc.id = bstr_to_utf8(aid);
-                            SysFreeString(aid);
-                        }
-                        if (nc.id.empty()) nc.id = nc.role + ":" + std::to_string(nc.n);
-                        if (!nc.password) {
-                            BSTR nm = nullptr;
-                            if (SUCCEEDED(el->get_CurrentName(&nm)) && nm) {
-                                nc.title = bstr_to_utf8(nm);
-                                SysFreeString(nm);
-                            }
-                        }
-                        // Skip noisy nameless container groups.
-                        if (nc.role == "AXGroup" && nc.title.empty() && !nc.password) continue;
-                        snap.controls.push_back(std::move(nc));
+                NativeControl nc;
+                nc.n = static_cast<int>(snap.controls.size()) + 1;
+                nc.password = (is_pw != FALSE);
+                if (nc.password) snap.has_password_field = true;
+                nc.role = nc.password ? "AXSecureTextField" : map_control_type(ct);
+                nc.enabled = (en != FALSE);
+                nc.x = er.left - wr.left;
+                nc.y = er.top - wr.top;
+                nc.w = ew;
+                nc.h = eh;
+                nc.control_hwnd = reinterpret_cast<HWND>(nhwnd);
+
+                BSTR aid = nullptr;
+                if (SUCCEEDED(el->get_CurrentAutomationId(&aid)) && aid) {
+                    nc.id = bstr_to_utf8(aid);
+                    SysFreeString(aid);
+                }
+                if (nc.id.empty()) nc.id = nc.role + ":" + std::to_string(nc.n);
+                if (!nc.password) {
+                    BSTR nm = nullptr;
+                    if (SUCCEEDED(el->get_CurrentName(&nm)) && nm) {
+                        nc.title = bstr_to_utf8(nm);
+                        SysFreeString(nm);
                     }
                 }
+                // Skip noisy nameless container groups.
+                if (nc.role == "AXGroup" && nc.title.empty() && !nc.password) continue;
+                snap.controls.push_back(std::move(nc));
             }
         }
     }
@@ -505,6 +522,81 @@ ControlSnapshot query_controls(HWND hwnd, int max_items) {
     return snap;
 }
 
+namespace {
+bool child_within_root(HWND child, HWND root_hwnd) {
+    if (!child || !IsWindow(child) || !root_hwnd || !IsWindow(root_hwnd)) return false;
+    DWORD child_pid = 0, root_pid = 0;
+    GetWindowThreadProcessId(child, &child_pid);
+    GetWindowThreadProcessId(root_hwnd, &root_pid);
+    return root_pid != 0 && child_pid == root_pid && GetAncestor(child, GA_ROOT) == root_hwnd;
+}
+
+bool uia_element_matches_control(HWND root_hwnd, const NativeControl& ctrl, IUIAutomationElement* el) {
+    if (!el || !root_hwnd || !IsWindow(root_hwnd)) return false;
+    RECT wr{};
+    if (!GetWindowRect(root_hwnd, &wr)) return false;
+    DWORD root_pid = 0;
+    GetWindowThreadProcessId(root_hwnd, &root_pid);
+    int el_pid = 0;
+    if (FAILED(el->get_CurrentProcessId(&el_pid)) || root_pid == 0 || static_cast<DWORD>(el_pid) != root_pid)
+        return false;
+    BOOL is_pw = FALSE;
+    if (FAILED(el->get_CurrentIsPassword(&is_pw)) || is_pw != FALSE) return false;
+    BOOL enabled = FALSE;
+    if (FAILED(el->get_CurrentIsEnabled(&enabled)) || enabled == FALSE) return false;
+    CONTROLTYPEID ct = 0;
+    if (FAILED(el->get_CurrentControlType(&ct)) || map_control_type(ct) != ctrl.role) return false;
+    const std::string synthetic_prefix = ctrl.role + ":";
+    const bool has_real_id = !ctrl.id.empty() && !ctrl.id.starts_with(synthetic_prefix) &&
+                             !ctrl.id.starts_with("hwnd_");
+    if (has_real_id) {
+        BSTR aid = nullptr;
+        std::string actual_id;
+        if (SUCCEEDED(el->get_CurrentAutomationId(&aid)) && aid) {
+            actual_id = bstr_to_utf8(aid);
+            SysFreeString(aid);
+        }
+        if (actual_id != ctrl.id) return false;
+    }
+    if (!ctrl.title.empty()) {
+        BSTR nm = nullptr;
+        std::string actual_title;
+        if (SUCCEEDED(el->get_CurrentName(&nm)) && nm) {
+            actual_title = bstr_to_utf8(nm);
+            SysFreeString(nm);
+        }
+        if (actual_title != ctrl.title) return false;
+    }
+    RECT er{};
+    if (FAILED(el->get_CurrentBoundingRectangle(&er))) return false;
+    const RECT expected{wr.left + ctrl.x, wr.top + ctrl.y, wr.left + ctrl.x + ctrl.w, wr.top + ctrl.y + ctrl.h};
+    const RECT allowed{wr.left - 4, wr.top - 4, wr.right + 4, wr.bottom + 4};
+    RECT overlap{}, clamped{};
+    return IntersectRect(&overlap, &er, &expected) != FALSE && IntersectRect(&clamped, &er, &allowed) != FALSE;
+}
+
+ComPtr<IUIAutomationElement> resolve_verified_uia_element(IUIAutomation* uia, HWND root_hwnd,
+                                                          const NativeControl& ctrl) {
+    if (!uia || !root_hwnd || !IsWindow(root_hwnd)) return nullptr;
+    if (ctrl.control_hwnd && child_within_root(ctrl.control_hwnd, root_hwnd)) {
+        ComPtr<IUIAutomationElement> el;
+        if (SUCCEEDED(uia->ElementFromHandle(ctrl.control_hwnd, el.GetAddressOf())) && el &&
+            uia_element_matches_control(root_hwnd, ctrl, el.Get())) {
+            return el;
+        }
+    }
+    RECT wr{};
+    if (!GetWindowRect(root_hwnd, &wr)) return nullptr;
+    POINT pt{wr.left + ctrl.x + ctrl.w / 2, wr.top + ctrl.y + ctrl.h / 2};
+    ComPtr<IUIAutomationElement> el;
+    if (SUCCEEDED(uia->ElementFromPoint(pt, el.GetAddressOf())) && el &&
+        uia_element_matches_control(root_hwnd, ctrl, el.Get())) {
+        return el;
+    }
+    return nullptr;
+}
+}  // namespace
+
 bool background_press_control(HWND root_hwnd, const NativeControl& ctrl, std::string& out_detail) {
     if (!root_hwnd || !IsWindow(root_hwnd)) {
         out_detail = "stale_target: window closed";
@@ -519,7 +611,7 @@ bool background_press_control(HWND root_hwnd, const NativeControl& ctrl, std::st
         return false;
     }
     // 1. Direct Win32 child BM_CLICK (instant, zero focus steal!)
-    if (ctrl.control_hwnd && IsWindow(ctrl.control_hwnd)) {
+    if (ctrl.control_hwnd && child_within_root(ctrl.control_hwnd, root_hwnd)) {
         wchar_t cls[64]{};
         GetClassNameW(ctrl.control_hwnd, cls, static_cast<int>(std::size(cls)));
         if (_wcsicmp(cls, L"Button") == 0) {
@@ -530,32 +622,30 @@ bool background_press_control(HWND root_hwnd, const NativeControl& ctrl, std::st
     }
     // 2. UIAutomation InvokePattern / TogglePattern / SelectionItemPattern (true background!)
     if (IUIAutomation* uia = uia_instance()) {
-        RECT wr{};
-        GetWindowRect(root_hwnd, &wr);
-        POINT pt{wr.left + ctrl.x + ctrl.w / 2, wr.top + ctrl.y + ctrl.h / 2};
-        ComPtr<IUIAutomationElement> el;
-        if (SUCCEEDED(uia->ElementFromPoint(pt, el.GetAddressOf())) && el) {
-            ComPtr<IUIAutomationInvokePattern> inv;
-            if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(inv.GetAddressOf()))) && inv) {
-                if (SUCCEEDED(inv->Invoke())) {
-                    out_detail = "uia_invoke";
-                    return true;
-                }
+        ComPtr<IUIAutomationElement> el = resolve_verified_uia_element(uia, root_hwnd, ctrl);
+        if (!el) {
+            out_detail = "stale_target: control identity changed";
+            return false;
+        }
+        ComPtr<IUIAutomationInvokePattern> inv;
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(inv.GetAddressOf()))) && inv) {
+            if (SUCCEEDED(inv->Invoke())) {
+                out_detail = "uia_invoke";
+                return true;
             }
-            ComPtr<IUIAutomationTogglePattern> tog;
-            if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(tog.GetAddressOf()))) && tog) {
-                if (SUCCEEDED(tog->Toggle())) {
-                    out_detail = "uia_toggle";
-                    return true;
-                }
+        }
+        ComPtr<IUIAutomationTogglePattern> tog;
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TogglePatternId, IID_PPV_ARGS(tog.GetAddressOf()))) && tog) {
+            if (SUCCEEDED(tog->Toggle())) {
+                out_detail = "uia_toggle";
+                return true;
             }
-            ComPtr<IUIAutomationSelectionItemPattern> sel;
-            if (SUCCEEDED(el->GetCurrentPatternAs(UIA_SelectionItemPatternId, IID_PPV_ARGS(sel.GetAddressOf()))) &&
-                sel) {
-                if (SUCCEEDED(sel->Select())) {
-                    out_detail = "uia_select";
-                    return true;
-                }
+        }
+        ComPtr<IUIAutomationSelectionItemPattern> sel;
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_SelectionItemPatternId, IID_PPV_ARGS(sel.GetAddressOf()))) && sel) {
+            if (SUCCEEDED(sel->Select())) {
+                out_detail = "uia_select";
+                return true;
             }
         }
     }
@@ -568,10 +658,16 @@ bool background_focus_control(HWND root_hwnd, const NativeControl& ctrl, std::st
         out_detail = "refused";
         return false;
     }
-    if (ctrl.control_hwnd && IsWindow(ctrl.control_hwnd)) {
-        PostMessageW(ctrl.control_hwnd, WM_SETFOCUS, 0, 0);
-        out_detail = "post_setfocus";
-        return true;
+    if (IUIAutomation* uia = uia_instance()) {
+        ComPtr<IUIAutomationElement> el = resolve_verified_uia_element(uia, root_hwnd, ctrl);
+        if (!el) {
+            out_detail = "stale_target: control identity changed";
+            return false;
+        }
+        if (SUCCEEDED(el->SetFocus())) {
+            out_detail = "uia_set_focus";
+            return true;
+        }
     }
     out_detail = "unsupported_background_focus";
     return false;
@@ -592,10 +688,15 @@ bool background_type_control(HWND root_hwnd, const NativeControl& ctrl, const st
         return false;
     }
     const std::wstring w = utf8_to_wide(utf8);
-    if (ctrl.control_hwnd && IsWindow(ctrl.control_hwnd)) {
+    if (ctrl.control_hwnd && child_within_root(ctrl.control_hwnd, root_hwnd)) {
         wchar_t cls[64]{};
         GetClassNameW(ctrl.control_hwnd, cls, static_cast<int>(std::size(cls)));
         if (_wcsicmp(cls, L"Edit") == 0 || wcsstr(cls, L"RichEdit") != nullptr) {
+            const LONG_PTR style = GetWindowLongPtrW(ctrl.control_hwnd, GWL_STYLE);
+            if ((style & ES_PASSWORD) != 0) {
+                out_detail = "refused: password field";
+                return false;
+            }
             SendMessageW(ctrl.control_hwnd, EM_SETSEL, 0, -1);
             SendMessageW(ctrl.control_hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(w.c_str()));
             out_detail = "em_replacesel";
@@ -603,20 +704,19 @@ bool background_type_control(HWND root_hwnd, const NativeControl& ctrl, const st
         }
     }
     if (IUIAutomation* uia = uia_instance()) {
-        RECT wr{};
-        GetWindowRect(root_hwnd, &wr);
-        POINT pt{wr.left + ctrl.x + ctrl.w / 2, wr.top + ctrl.y + ctrl.h / 2};
-        ComPtr<IUIAutomationElement> el;
-        if (SUCCEEDED(uia->ElementFromPoint(pt, el.GetAddressOf())) && el) {
-            ComPtr<IUIAutomationValuePattern> vp;
-            if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(vp.GetAddressOf()))) && vp) {
-                BSTR b = SysAllocStringLen(w.data(), static_cast<UINT>(w.size()));
-                const HRESULT hr = vp->SetValue(b);
-                SysFreeString(b);
-                if (SUCCEEDED(hr)) {
-                    out_detail = "uia_set_value";
-                    return true;
-                }
+        ComPtr<IUIAutomationElement> el = resolve_verified_uia_element(uia, root_hwnd, ctrl);
+        if (!el) {
+            out_detail = "stale_target: control identity changed";
+            return false;
+        }
+        ComPtr<IUIAutomationValuePattern> vp;
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_ValuePatternId, IID_PPV_ARGS(vp.GetAddressOf()))) && vp) {
+            BSTR b = SysAllocStringLen(w.data(), static_cast<UINT>(w.size()));
+            const HRESULT hr = vp->SetValue(b);
+            SysFreeString(b);
+            if (SUCCEEDED(hr)) {
+                out_detail = "uia_set_value";
+                return true;
             }
         }
     }
