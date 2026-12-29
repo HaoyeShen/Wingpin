@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <functional>
@@ -811,12 +812,22 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
         window_index_for_test->store(0, std::memory_order_relaxed);
         impl_->capture_stage.store(stage, std::memory_order_release);
     };
-    const auto hold = [&](const char* reason) {
+    const auto hold = [&](const char* reason, bool keep_dxgi = false) {
         out = {};
         out.privacy_held = true;
         out.hold_reason = reason;
         record_stage("release_held_resources");
-        release_capture_resources();
+        if (keep_dxgi) {
+            // Preserve the D3D11 duplication across transient window churn while still
+            // invalidating cached frame bytes so the next frame must be freshly acquired.
+            impl_->dxgi.has_frame = false;
+            if (!impl_->dxgi.raw.empty()) SecureZeroMemory(impl_->dxgi.raw.data(), impl_->dxgi.raw.size());
+            if (!impl_->dxgi.work.empty()) SecureZeroMemory(impl_->dxgi.work.data(), impl_->dxgi.work.size());
+            impl_->bitmap.clear();
+            impl_->history.clear();
+        } else {
+            release_capture_resources();
+        }
         return false;
     };
     RECT display{};
@@ -924,7 +935,9 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
             Sleep(kBackoffMs[attempt]);
             continue;
         }
-        return hold(race_reason ? race_reason : "display_window_validation_failed");
+        RECT check_after{};
+        const bool transient_only = race_reason && is_transient_display_race(race_reason) && !target_failure(check_after);
+        return hold(race_reason ? race_reason : "display_window_validation_failed", transient_only);
     }
     RECT checked{};
     out.timing.privacy_ms = capture_detail::elapsed_ms(preflight_started, pixels_started) +

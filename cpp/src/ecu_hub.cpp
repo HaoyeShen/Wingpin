@@ -2720,11 +2720,12 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
             }
             if (!after_app_launch && !ready() && !s->privacy_blocked_locked() && !stopped() &&
                 steady_clock::now() < deadline) {
-                // Retry one refresh before aborting when heavy apps transiently churn display capture.
+                // Retry one refresh before aborting when heavy apps (e.g. Word/Chrome) slow display UIA scans.
+                const auto extra_ms = milliseconds(s->capture_mode == "screen" ? 3700 : 2200);
                 lock.unlock();
                 s->send_envelope("media.frame.refresh", json::Value::object());
                 lock.lock();
-                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(2200)), [&] {
+                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + extra_ms), [&] {
                     return ready() || s->privacy_blocked_locked() || stopped();
                 });
             }
