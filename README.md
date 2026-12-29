@@ -2,8 +2,8 @@
 
 **Wingpin（WPin）** 是面向 **macOS（Apple Silicon，macOS 14 及以上）** 与 **Windows x64** 的原生桌面助手，不再仅面向 Apple Silicon Mac。输入任务、按住快捷键说话，或从 MCP 客户端发出指令。你选择共享的应用或显示器，Wingpin 观察当前画面、执行动作，再用新画面核对结果。
 
-- **Windows x64（安装包 · `1.3.24`）**：**[下载 Setup EXE（7.9 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.24)　[Windows 源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
-- **macOS（Apple Silicon · `1.3.24` / 构建 28）**：**[下载 DMG（22.9 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-macOS-arm64.dmg)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-macOS-arm64.dmg.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.24)
+- **Windows x64（安装包 · `1.3.25`）**：**[下载 Setup EXE（7.0 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.25/Wingpin-1.3.25-Setup-x64.exe)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.25/Wingpin-1.3.25-Setup-x64.exe.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.25)　[Windows 源码分支](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)
+- **macOS（Apple Silicon · `1.3.25` / 构建 29）**：**[下载 DMG（22.9 MB）](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.25/Wingpin-1.3.25-macOS-arm64.dmg)**　[SHA-256 校验文件](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.25/Wingpin-1.3.25-macOS-arm64.dmg.sha256)　[发行说明](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.25)
 
 macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视觉通道；Windows x64 端采用自研 `WPinGfx`、Win32/UIA 原生客户端、WebRTC 与同一套 C++20 后端。两端运行时均无需 Python。
 
@@ -14,18 +14,18 @@ macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视�
   </picture>
 </p>
 
-## 这一版有什么变化（`1.3.24`）
+## 这一版有什么变化（`1.3.25`）
 
-- **macOS 单窗口录制与可录制指针**　新增自带单窗口录制（ScreenCaptureKit 直接采集指定窗口、合成虚拟指针与动效、按应用隔离声音、密码框遮罩、保存至 `~/Movies/Wingpin/`）与独立可录制指针图层；菜单栏高 CPU 占用修复（样式缓存与重复赋值保护）；支持指针旁模型提问与直接回复。
-- **速度与连接复用（双端通用）**　新增 6 类安全组合宏（`click_type`、`click_type_enter`、`replace_text`、`find_text`、`goto_url`、`new_tab_url`）与展开前守卫、宏内免阻塞串联（`skip_feedback`）、`SSESessionPool` 连接池复用（含 `stream_complete` 同帧修复）、DeepSeek `thinking: disabled` 快速路径与 `after_app_launch` 启动弹性等待。
-- **Windows x64 升级**　新增 `Display-DXGI` 整屏抓帧、多窗口隐私扫描缓存、远程可见性切换、任务期间主窗口自动隐藏/恢复与统一深/浅色自定义弹窗。
+- **操作准确性修复（双端通用）**　修复中文智能引号解析与 `open` 路径反斜杠保留；补齐宏内回执串联、`stale_*`/`wait` 后强制刷新画面（`require_new_frame`），消除旧帧死循环；加入连续 3 次无变化重复动作熔断（FNV-1a）；优化 `ecu-hub` 日志脱敏与 `stream_complete` 连接回收。
+- **macOS 专项修复（`1.3.25` / 构建 29）**　Chrome 159 地址栏改走 `kAXValueAttribute`（`via=ax-value`），修复写入网址后回车失效；放宽 AppKit TextEdit 与 Microsoft Word 可选 `AXDescription` 错误及无子节点的滚动/分隔容器校验（Word 控件表从 `0` 恢复到 `97` 项）；`Commands.swift` 保留文本内部中文弯引号；反馈等待预算调至 `320 ms`。
+- **Windows x64 专项修复（`1.3.25`）**　统一 `rect_within_shared_display`（允许单屏非最大化窗口轻微超出空边缘，同时严格隔离多屏边界）；修复瞬态竞态误触发 `no verified display window order` 与已销毁窗口引起的 `uia_password_scan_failed`；加固 `set_auto_drive_allowed`、Shift 修饰键、递归 `deepest_child_at` 与 `ControlViewWalker` 身份核验；瞬态重连复用 DXGI 并调高 `screen` 模式等待预算；统一应用/Hub/MCP/清单/安装器版本至 `1.3.25`。
 - **保留原有安全边界**　单应用共享、密码框黑遮罩、`AXSecureTextField` 整表拦截、`SafetyGate`、人工接管、双击 `Esc` 急停与 `stale_*` 检查均未削弱。
 
 <p align="center">
   <img src="docs/images/settings.png" width="980" alt="Wingpin 深浅色控制台和共享预览，使用合成画面">
 </p>
 
-[安装](#安装) · [使用指南](docs/guide.md) · [延迟对照与复测](benchmarks/latency.md) · [从源码构建](#从源码构建) · [测试与验证](docs/testing.md) · [通信协议](protocol/ex_c_use-protocol.v1.json) · [上一版更新](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.23)
+[安装](#安装) · [使用指南](docs/guide.md) · [延迟对照与复测](benchmarks/latency.md) · [从源码构建](#从源码构建) · [测试与验证](docs/testing.md) · [通信协议](protocol/ex_c_use-protocol.v1.json) · [上一版更新](https://github.com/HaoyeShen/Wingpin/releases/tag/v1.3.24)
 
 <details>
 <summary>查看任务浮窗和清理确认框</summary>
@@ -41,9 +41,9 @@ macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视�
 
 ## 安装
 
-### macOS（Apple Silicon · macOS 14+ · `1.3.24` / 构建 28）
+### macOS（Apple Silicon · macOS 14+ · `1.3.25` / 构建 29）
 
-1. 升级前先停止任务并退出旧版。打开[安装镜像](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-macOS-arm64.dmg)，将 **Wingpin** 拖入 **Applications（应用程序）**，从「应用程序」启动。
+1. 升级前先停止任务并退出旧版。打开[安装镜像](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.25/Wingpin-1.3.25-macOS-arm64.dmg)，将 **Wingpin** 拖入 **Applications（应用程序）**，从「应用程序」启动。
 2. 应用更名后沿用原有偏好、钥匙串服务标识和 MCP 工具名。请在「接入中心」检查已有客户端的启动路径，重新接入仍指向旧名称的客户端，然后重启对应的 MCP 会话。
 3. 本版使用本机临时签名，未经 Apple 公证。请先核对来源和校验值。首次启动或升级时 macOS 可能要求重新授权屏幕录制和辅助功能。
 
@@ -53,23 +53,23 @@ macOS 端采用 Swift 原生客户端、自研 C++20 后端与 WebRTC 实时视�
 将同一版本的 DMG 和 `.sha256` 文件放在同一目录，再在终端进入该目录。结果应为 `OK`。
 
 ```sh
-shasum -a 256 -c Wingpin-1.3.24-macOS-arm64.dmg.sha256
+shasum -a 256 -c Wingpin-1.3.25-macOS-arm64.dmg.sha256
 ```
 
-镜像的 SHA-256 为 `6acc3e51b850228e137fc810327150f160c4c162968b06e037e359fe72d18c14`。
+镜像的 SHA-256 为 `7128518fe553ff98aa6a4e45ad6f736fe31ac1aa43b83aab9945e08dc8cdd7a6`。
 
 </details>
 
-### Windows x64（安装包 · `1.3.24`）
+### Windows x64（安装包 · `1.3.25`）
 
-1. 下载 [Wingpin-1.3.24-Setup-x64.exe](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.24/Wingpin-1.3.24-Setup-x64.exe) 与 `.sha256` 文件并核对校验值（`cc105aead6d3c2ff92b91eb3fd10f71adaa3865a8c7dd5c2a63d1626e6aa4327`）：
+1. 下载 [Wingpin-1.3.25-Setup-x64.exe](https://github.com/HaoyeShen/Wingpin/releases/download/v1.3.25/Wingpin-1.3.25-Setup-x64.exe) 与 `.sha256` 文件并核对校验值（`5a49ce4fc3b48dd53bbee063c7e7fa8167e98d7c0eeb6c4c0f014990f2c1945f`）：
 
 ```powershell
-Get-FileHash .\Wingpin-1.3.24-Setup-x64.exe -Algorithm SHA256
+Get-FileHash .\Wingpin-1.3.25-Setup-x64.exe -Algorithm SHA256
 ```
 
 2. 双击运行原生安装向导（默认安装至 `%LOCALAPPDATA%\Programs\Wingpin`，无需管理员权限，自动保留原有配置与 API 密钥，支持在「应用与功能」中卸载）。安装包暂未经过代码签名，Windows SmartScreen 可能会提示，请先核对来源与校验值。连按两次 `Esc` 可全局急停。
-3. 本版在 `1.3.23.29`（R29）基础上新增 `Display-DXGI` 整屏抓帧（`0.1–9.6 ms`，保留 GDI 回退）、`wpin_password_guard` 多窗口模式、6 类安全组合宏（`click_type`、`click_type_enter`、`replace_text`、`find_text`、`goto_url`、`new_tab_url`）与展开前守卫、宏内免阻塞串联（`skip_feedback`）、Chrome 提示词与 `drive click` 引导、`after_app_launch` `6000 ms` 启动等待、WinHTTP HTTP/2 与 DeepSeek 快速路径、远程可见性切换、任务期间主窗口自动隐藏/恢复、统一深/浅色自定义弹窗，并修复「任务详情」右侧文字裁切。内嵌的 3 个 `V6OPT7` 核心可执行文件已在 Windows 10 22H2（Build 19045.6466，`3024×1898`，`Display-DXGI`，DeepSeek `deepseek-flash`）完成 5 组门禁及真实 Chrome/跨窗实测（`chrome_trace` 双标签提交 `12.32s → 4.08s`、实机 GUI 双标签任务 `19s → 14s`、跨窗任务 `10s → 9s`）；`1.3.24` 安装向导外壳已完成交叉编译与载荷校验（共 25 个文件），尚未在 Win10 重做隔离安装/卸载实跑，Windows 11 及独显环境待验收。更多说明与构建方式见 [`codex/windows-1.3.23`](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)。
+3. 本版在 `1.3.24` 基础上集中修复误操作与卡死问题：统一单屏边缘悬空窗口边界判定、瞬态抓帧竞态、已销毁窗口导致的密码扫描报错、`stale_*`/`wait` 后强制刷新画面、中文智能引号与 `open` 路径反斜杠、连续 3 次无变化重复动作熔断及 UIA 身份核验，并统一全部核心组件与安装器版本至 `1.3.25`。安装包（共 25 个载荷文件）已在 Windows 10 22H2 实机完成静默升级验收（`DisplayVersion=1.3.25`、`Session 1` 正常启动），静态链接零外部运行时依赖；Windows 11 及独显环境待验收。更多说明与构建方式见 [`codex/windows-1.3.23`](https://github.com/HaoyeShen/Wingpin/tree/codex/windows-1.3.23)。
 
 ## 第一次使用
 
@@ -125,7 +125,7 @@ python -I -B benchmarks/check.py
 | [protocol](protocol) | 客户端与本地服务之间的消息格式 |
 | [benchmarks](benchmarks) | 隔离测试窗口、数值样本、测量方法和复算脚本 |
 
-应用标识为 `local.ex-c-use`，当前构建号为 `27`。MCP 服务名为 `ex_c_use`，服务端版本为 `1.3.23-cpp20`，提供 14 个工具。工具注册后，应用仍需建立共享会话才能访问选定窗口。
+应用标识为 `local.ex-c-use`，当前构建号为 `29`。MCP 服务名为 `ex_c_use`，服务端版本为 `1.3.25-cpp20`，提供 14 个工具。工具注册后，应用仍需建立共享会话才能访问选定窗口。
 
 ## 许可
 
