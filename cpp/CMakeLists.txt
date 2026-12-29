@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(WingpinWindows VERSION 1.3.24 LANGUAGES CXX)
+project(WingpinWindows VERSION 1.3.25 LANGUAGES CXX)
 if(NOT WIN32)
     message(FATAL_ERROR "该构建只面向 Windows。交叉编译需指定 Windows 工具链。")
 endif()

@@ -880,7 +880,7 @@ void Hub::handle_ws_client(Socket fd) {
 
                 ecu::json::Value rdata = ecu::json::Value::object();
                 rdata["session"] = session->session_id;
-                rdata["brain"] = "ex_c_use_cpp/1.3.24";
+                rdata["brain"] = "ex_c_use_cpp/1.3.25";
                 rdata["provider"] = cfg_.provider;
                 if (session->automatic_input) rdata["automatic_input"] = true;
                 rdata["decider"] = "local:";

@@ -211,7 +211,7 @@ def probe(port, owner, mcp):
     require(HEADER.size == 13, "帧头长度错误")
     init = mcp.result(mcp.send("initialize", protocolVersion="2025-06-18", capabilities={},
                                clientInfo={"name": "ecu-fixture", "version": "1"}))
-    require(init["serverInfo"] == {"name": "ex_c_use", "version": "1.3.24-cpp20"}, "MCP 版本不匹配")
+    require(init["serverInfo"] == {"name": "ex_c_use", "version": "1.3.25-cpp20"}, "MCP 版本不匹配")
     tools = mcp.result(mcp.send("tools/list"))["tools"]
     require(len(tools) == 14 and {t["name"] for t in tools} == {"ex_c_use_" + k for k in TOOLS},
             "MCP 工具清单错误")

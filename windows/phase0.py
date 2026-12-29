@@ -108,7 +108,7 @@ def pe_info(path):
     if path.stem == "ecu-hub":
         require({"ws2_32.dll", "bcrypt.dll", "winhttp.dll", "advapi32.dll"}.issubset(dlls), "缺少原生 Hub 依赖")
     if path.stem == "ecu-mcp":
-        require((b"1.3.24-cpp20" in data or b"1.3.23-cpp20" in data or b"1.3.19-cpp20" in data) and all(("ex_c_use_" + name).encode() in data for name in
+        require((b"1.3.25-cpp20" in data or b"1.3.24-cpp20" in data or b"1.3.23-cpp20" in data or b"1.3.19-cpp20" in data) and all(("ex_c_use_" + name).encode() in data for name in
             "observe windows controls step act keys sequence stop tasks task_status run_task set_mode decide point".split()),
             "MCP 版本或工具标识缺失")
     return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "imports": sorted(dlls),
