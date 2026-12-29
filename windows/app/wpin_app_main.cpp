@@ -56,7 +56,7 @@ using wpin::app::tr;
 
 namespace {
 
-constexpr char kWingpinVersion[] = "1.3.23";
+constexpr char kWingpinVersion[] = "1.3.24";
 constexpr int kCopyDiagnostics = 511;
 constexpr UINT kTrayMsg = WM_APP + 42;
 constexpr UINT kTrayID = 1001;

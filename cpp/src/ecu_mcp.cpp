@@ -660,7 +660,7 @@ std::optional<Value> StdioServer::handle_message(const Value& msg) {
         result["capabilities"] = std::move(caps);
         Value info = Value::object();
         info["name"] = "ex_c_use";
-        info["version"] = "1.3.23-cpp20";
+        info["version"] = "1.3.24-cpp20";
         result["serverInfo"] = std::move(info);
         result["instructions"] =
 #ifdef _WIN32
