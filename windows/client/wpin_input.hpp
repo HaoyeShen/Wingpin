@@ -22,6 +22,12 @@ struct InputReceipt {
     std::string detail;
 };
 
+/// Returns true when a window/focus rect is safely scoped to the shared monitor:
+/// either fully inside `display_bounds`, a maximized/full-monitor frame within the
+/// invisible resize-border margin, or a non-maximized window owned by `display_scope`
+/// that overhangs empty virtual-desktop edge without touching any other monitor.
+bool rect_within_shared_display(HWND root, const RECT& rect, const RECT& display_bounds, HMONITOR display_scope);
+
 /// Tracks global emergency stop (double-Esc within 450ms) and physical human takeover.
 /// Injected events tagged with our magic dwExtraInfo are ignored so the agent never stops itself.
 class InputArbiter {

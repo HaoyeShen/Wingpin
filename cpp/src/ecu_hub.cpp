@@ -3004,7 +3004,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 std::lock_guard<std::mutex> lock(s->state_mu);
                 return s->capture_mode == "screen";
             }();
-            const int feedback_budget_ms = feedback ? (screen_scope ? 450 : 120) : 0;
+            const int feedback_budget_ms = feedback ? (screen_scope ? 900 : 120) : 0;
             auto res = dispatch_lines(s, one, std::nullopt, needs_table ? expected_table : "", nullptr, 60,
                                       feedback_budget_ms, 0, browser_guard
                                           ? (browser_guard->kind == planner::BrowserGuard::Kind::fill ? "填写网址" : "按下回车")

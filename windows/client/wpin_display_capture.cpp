@@ -304,11 +304,12 @@ void log_mask_failure_once(const char* stage, HWND hwnd, const std::string& deta
     if (logs.fetch_add(1, std::memory_order_relaxed) >= 16) return;
     wchar_t wcls[64]{};
     char cls[64] = "unknown";
-    if (hwnd && GetClassNameW(hwnd, wcls, static_cast<int>(std::size(wcls))) > 0) {
+    const int alive = (hwnd && IsWindow(hwnd)) ? 1 : 0;
+    if (alive && GetClassNameW(hwnd, wcls, static_cast<int>(std::size(wcls))) > 0) {
         WideCharToMultiByte(CP_UTF8, 0, wcls, -1, cls, static_cast<int>(std::size(cls)), nullptr, nullptr);
     }
-    std::fprintf(stderr, "wpin display mask failure stage=%s class=%s err=%s\n",
-                 stage ? stage : "unknown", cls, detail.empty() ? "unknown" : detail.c_str());
+    std::fprintf(stderr, "wpin display mask failure stage=%s alive=%d class=%s err=%s\n",
+                 stage ? stage : "unknown", alive, cls, detail.empty() ? "unknown" : detail.c_str());
     std::fflush(stderr);
 }
 
@@ -866,7 +867,7 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
         std::string mask_err;
         HWND failed_hwnd = nullptr;
         if (!gather_masks(display, initial, masks, window_index_for_test, mask_err, &failed_hwnd)) {
-            if (is_transient_mask_error(mask_err)) {
+            if (is_transient_mask_error(mask_err) || (failed_hwnd && !IsWindow(failed_hwnd))) {
                 race_reason = "display_window_masks_changed";
             } else {
                 log_mask_failure_once("pre", failed_hwnd, mask_err);
@@ -904,7 +905,7 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
                     if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
                     record_stage("scan_post_capture_masks");
                     if (!gather_masks(display, observed, observed_masks, window_index_for_test, mask_err, &failed_hwnd)) {
-                        if (is_transient_mask_error(mask_err)) {
+                        if (is_transient_mask_error(mask_err) || (failed_hwnd && !IsWindow(failed_hwnd))) {
                             race_reason = "display_window_masks_changed";
                         } else {
                             log_mask_failure_once("post", failed_hwnd, mask_err);

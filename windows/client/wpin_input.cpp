@@ -161,24 +161,6 @@ bool contains_rect(const RECT& outer, const RECT& inner) {
            inner.right > inner.left && inner.bottom > inner.top;
 }
 
-// Maximized Windows frames (Chrome, Edge, Explorer, VS Code) extend past the
-// monitor bounds by the invisible resize border (~8 px at 96 DPI, larger on high DPI).
-// Allow that border overhang only for IsZoomed windows owned by the shared monitor.
-bool within_display_bounds(HWND root, const RECT& rect, const RECT& display_bounds, HMONITOR display_scope) {
-    if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
-    RECT overlap{};
-    if (!IntersectRect(&overlap, &rect, &display_bounds)) return false;
-    if (contains_rect(display_bounds, rect)) return true;
-    if (!root) return false;
-    const bool covers_monitor = rect.left <= display_bounds.left && rect.top <= display_bounds.top &&
-                                rect.right >= display_bounds.right && rect.bottom >= display_bounds.bottom;
-    if (!IsZoomed(root) && !covers_monitor) return false;
-    if (display_scope && MonitorFromWindow(root, MONITOR_DEFAULTTONULL) != display_scope) return false;
-    const int pad = std::max(16, GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) + 12);
-    return rect.left >= display_bounds.left - pad && rect.top >= display_bounds.top - pad &&
-           rect.right <= display_bounds.right + pad && rect.bottom <= display_bounds.bottom + pad;
-}
-
 INPUT mouse_move(POINT pt) {
     const int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
@@ -206,6 +188,38 @@ InputReceipt send_failed(UINT sent) {
 }
 
 }  // namespace
+
+bool rect_within_shared_display(HWND root, const RECT& rect, const RECT& display_bounds, HMONITOR display_scope) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) return false;
+    RECT overlap{};
+    if (!IntersectRect(&overlap, &rect, &display_bounds)) return false;
+    if (contains_rect(display_bounds, rect)) return true;
+    if (!root) return false;
+    if (display_scope && MonitorFromWindow(root, MONITOR_DEFAULTTONULL) != display_scope) return false;
+    const bool covers_monitor = rect.left <= display_bounds.left && rect.top <= display_bounds.top &&
+                                rect.right >= display_bounds.right && rect.bottom >= display_bounds.bottom;
+    if (IsZoomed(root) || covers_monitor) {
+        const int pad = std::max(16, GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) + 12);
+        return rect.left >= display_bounds.left - pad && rect.top >= display_bounds.top - pad &&
+               rect.right <= display_bounds.right + pad && rect.bottom <= display_bounds.bottom + pad;
+    }
+    if (!display_scope) return false;
+    struct MonitorCheck {
+        HMONITOR scope;
+        bool saw_scope = false;
+        bool touches_other = false;
+    } check{display_scope, false, false};
+    EnumDisplayMonitors(nullptr, &rect, [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* ctx = reinterpret_cast<MonitorCheck*>(lp);
+        if (mon == ctx->scope) {
+            ctx->saw_scope = true;
+            return TRUE;
+        }
+        ctx->touches_other = true;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&check));
+    return check.saw_scope && !check.touches_other;
+}
 
 struct InputArbiter::Impl {
     std::mutex mu;
@@ -408,7 +422,7 @@ bool WindowExecutor::current_target() const {
     return authorized_desktop_ && authorized_desktop_() &&
            GetMonitorInfoW(display_scope_, &monitor) && EqualRect(&monitor.rcMonitor, &display_bounds_) &&
            IsWindowVisible(target_) && !IsIconic(target_) && GetWindowRect(target_, &window) &&
-           within_display_bounds(target_, window, display_bounds_, display_scope_);
+           rect_within_shared_display(target_, window, display_bounds_, display_scope_);
 }
 
 bool WindowExecutor::prepare_drive(bool activate, std::string& reason) const {
@@ -450,7 +464,7 @@ InputReceipt WindowExecutor::check_drive(bool keyboard, const POINT* hit) const 
         RECT focus{};
         HWND focus_hwnd = gui.hwndFocus ? gui.hwndFocus : target_;
         if (!GetWindowRect(focus_hwnd, &focus) ||
-            !within_display_bounds(target_, focus, display_bounds_, display_scope_))
+            !rect_within_shared_display(target_, focus, display_bounds_, display_scope_))
             return {false, false, "none", "focus_outside_shared_display"};
     }
     if (hit && display_scope_ && !PtInRect(&display_bounds_, *hit))

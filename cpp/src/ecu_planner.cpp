@@ -1644,6 +1644,7 @@ TaskResult run_task_loop(const TaskRequest& req,
                                 return false;
                             }
                             reconsider = true;
+                            if (host.require_new_frame) host.require_new_frame(frame->seq);
                             failure_detail = result.feedback;
                             turn_feedback.push_back((automatic ? (route == "drive" ? "前台 · " : "后台 · ") : "") + result.feedback);
                             return false;
@@ -1686,6 +1687,9 @@ TaskResult run_task_loop(const TaskRequest& req,
                                 : " [画面未变化，先核对实际效果，勿重复投递]";
                         }
                         turn_feedback.push_back(result.feedback);
+                        if (pcmd.verb == "wait" && host.require_new_frame) {
+                            host.require_new_frame(frame->seq);
+                        }
                         if (sent_input) {
                             if (pcmd.verb == "open") {
                                 reobserve = true;

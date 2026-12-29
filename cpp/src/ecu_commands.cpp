@@ -115,7 +115,8 @@ std::vector<std::string> split_args(std::string_view rest) {
     return out;
 }
 
-std::optional<std::pair<std::string, std::string_view>> parse_quoted(std::string_view s) {
+std::optional<std::pair<std::string, std::string_view>> parse_quoted(std::string_view s,
+                                                                      bool preserve_backslashes = false) {
     s = trim(s);
     if (s.empty()) return std::nullopt;
     char quote = '\0';
@@ -140,15 +141,25 @@ std::optional<std::pair<std::string, std::string_view>> parse_quoted(std::string
             return std::make_pair(std::move(out), trim(s.substr(i)));
         }
         if (c == '\\' && i < s.size()) {
-            const char esc = s[i++];
-            switch (esc) {
-                case 'n': out.push_back('\n'); break;
-                case 't': out.push_back('\t'); break;
-                case 'r': out.push_back('\r'); break;
-                case '\\': out.push_back('\\'); break;
-                case '"': out.push_back('"'); break;
-                case '\'': out.push_back('\''); break;
-                default: out.push_back(esc); break;
+            const char esc = s[i];
+            if (preserve_backslashes) {
+                if (esc == '\\' || (!smart && esc == quote)) {
+                    ++i;
+                    out.push_back(esc);
+                } else {
+                    out.push_back('\\');
+                }
+            } else {
+                ++i;
+                switch (esc) {
+                    case 'n': out.push_back('\n'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '"': out.push_back('"'); break;
+                    case '\'': out.push_back('\''); break;
+                    default: out.push_back(esc); break;
+                }
             }
         } else {
             out.push_back(c);
@@ -466,7 +477,7 @@ std::optional<ParseResult> parse_line(std::string_view line) {
     }
 
     if (verb == "type" || verb == "say" || verb == "done" || verb == "note" || verb == "open") {
-        auto q = parse_quoted(rest);
+        auto q = parse_quoted(rest, verb == "open");
         if (!q) return make_err("expected quoted string", cleaned);
         const size_t limit = (verb == "open") ? kMaxOpenChars : kMaxTypeChars;
         if (q->first.size() > limit) return make_err("string exceeds limit", cleaned);

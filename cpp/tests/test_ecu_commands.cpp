@@ -94,6 +94,18 @@ int main() {
     auto p5 = ecu::commands::parse_line("hold mouse right");
     assert(p5 && std::get<ecu::commands::ParsedCommand>(*p5).verb == "hold_mouse");
 
+    // Windows paths in `open` must preserve raw backslashes (e.g. `\r` in `\root`) and unescape `\\`.
+    auto win_open_raw = ecu::commands::parse_line(
+        "open \"C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE\"");
+    assert(win_open_raw && std::holds_alternative<ecu::commands::ParsedCommand>(*win_open_raw));
+    assert(std::get<ecu::commands::ParsedCommand>(*win_open_raw).args["target"].as_string() ==
+           "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE");
+    auto win_open_escaped = ecu::commands::parse_line(
+        "open \"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\"");
+    assert(win_open_escaped && std::holds_alternative<ecu::commands::ParsedCommand>(*win_open_escaped));
+    assert(std::get<ecu::commands::ParsedCommand>(*win_open_escaped).args["target"].as_string() ==
+           "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+
     std::cout << "PASS test_ecu_commands\n";
     return 0;
 }

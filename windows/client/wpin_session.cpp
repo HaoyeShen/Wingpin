@@ -686,7 +686,6 @@ struct ClientSession::Impl {
             if (!display) f.timing.schedule = schedule;
         }
         if (!ok || f.privacy_held) {
-            if (display && !display_frame_held.exchange(true)) executor.release_all_held();
             const std::string reason = f.hold_reason.empty() ? "privacy_hold" : f.hold_reason;
             const bool transient_race = display && (
                 reason == "display_pre_capture_window_members_changed" ||
@@ -714,6 +713,7 @@ struct ClientSession::Impl {
                 if (force) pending_forced_frame.store(true);
                 return FrameResult::unavailable;
             }
+            if (display && !display_frame_held.exchange(true)) executor.release_all_held();
             std::fprintf(stderr, "wpin capture held reason=%s streak=%d\n",
                          reason.c_str(), transient_hold_streak);
             std::fflush(stderr);
@@ -956,34 +956,32 @@ struct ClientSession::Impl {
     }
 
     bool within_display_rect(HWND root, const RECT& bounds) const {
-        if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return false;
-        RECT overlap{};
-        if (!IntersectRect(&overlap, &bounds, &display_bounds)) return false;
-        if (bounds.left >= display_bounds.left && bounds.top >= display_bounds.top &&
-            bounds.right <= display_bounds.right && bounds.bottom <= display_bounds.bottom) return true;
-        if (!root) return false;
-        const bool covers_monitor = bounds.left <= display_bounds.left && bounds.top <= display_bounds.top &&
-                                    bounds.right >= display_bounds.right && bounds.bottom >= display_bounds.bottom;
-        if (!IsZoomed(root) && !covers_monitor) return false;
-        if (display && MonitorFromWindow(root, MONITOR_DEFAULTTONULL) != display) return false;
-        const int pad = std::max(16, GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) + 12);
-        return bounds.left >= display_bounds.left - pad && bounds.top >= display_bounds.top - pad &&
-               bounds.right <= display_bounds.right + pad && bounds.bottom <= display_bounds.bottom + pad;
+        return rect_within_shared_display(root, bounds, display_bounds, display);
     }
 
-    const DisplayWindowIdentity* observed_display_window(const FrameMapping& frame, HWND hwnd) const {
-        if (!hwnd || !frame.seq || !EqualRect(&frame.bounds, &display_bounds)) return nullptr;
+    const DisplayWindowIdentity* observed_display_window(const FrameMapping& frame, HWND hwnd,
+                                                           const char** reason_out = nullptr) const {
+        const auto fail = [&](const char* r) -> const DisplayWindowIdentity* {
+            if (reason_out) *reason_out = r;
+            return nullptr;
+        };
+        if (!hwnd) return fail("no_window");
+        if (!frame.seq || !EqualRect(&frame.bounds, &display_bounds)) return fail("frame_missing");
         const HWND root = GetAncestor(hwnd, GA_ROOT);
         DWORD pid = 0;
         RECT bounds{};
         if (!root || !GetWindowThreadProcessId(root, &pid) || !pid || pid == GetCurrentProcessId() ||
-            root == GetDesktopWindow() ||
-            !IsWindowVisible(root) || IsIconic(root) || !GetWindowRect(root, &bounds) ||
-            !within_display_rect(root, bounds)) return nullptr;
-        const auto entry = std::find_if(frame.windows.begin(), frame.windows.end(), [&](const auto& item) {
-            return item.hwnd == root && item.pid == pid && EqualRect(&item.bounds, &bounds);
-        });
-        return entry == frame.windows.end() ? nullptr : &*entry;
+            root == GetDesktopWindow()) return fail("invalid_window");
+        if (!IsWindowVisible(root) || IsIconic(root)) return fail("window_hidden");
+        if (!GetWindowRect(root, &bounds) || !within_display_rect(root, bounds)) return fail("window_outside_display");
+        bool saw_hwnd = false;
+        for (const auto& item : frame.windows) {
+            if (item.hwnd == root && item.pid == pid) {
+                saw_hwnd = true;
+                if (EqualRect(&item.bounds, &bounds)) return &item;
+            }
+        }
+        return fail(saw_hwnd ? "window_bounds_changed" : "window_not_in_frame");
     }
 
     const DisplayWindowIdentity* observed_display_hit(const FrameMapping& frame, POINT point) const {
@@ -1101,8 +1099,13 @@ struct ClientSession::Impl {
                                          second->y - window->bounds.top, mode);
         }
 
-        const auto* window = observed_display_window(frame, GetForegroundWindow());
-        if (!window) return {false, false, "none", "stale_target: no observed foreground window on the shared display"};
+        const char* obs_why = nullptr;
+        const auto* window = observed_display_window(frame, GetForegroundWindow(), &obs_why);
+        if (!window) {
+            return {false, false, "none",
+                    std::string("stale_target: no observed foreground window on the shared display (") +
+                        (obs_why ? obs_why : "unknown") + ")"};
+        }
         GUITHREADINFO gui{};
         gui.cbSize = sizeof(gui);
         RECT focus{};
