@@ -2704,7 +2704,7 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
                (!after_seq || f.seq > *after_seq) && f.captured_after(captured_after);
     };
     if (wait_for_frame && !ready() && !s->privacy_blocked_locked()) {
-        const auto pre_refresh_ms = (after_seq || captured_after >= 0) ? milliseconds(15) : milliseconds(120);
+        const auto pre_refresh_ms = (after_seq || captured_after >= 0) ? milliseconds(15) : milliseconds(80);
         s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + pre_refresh_ms), [&] {
             return ready() || s->privacy_blocked_locked() || stopped();
         });
@@ -2712,28 +2712,29 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
             lock.unlock();
             s->send_envelope("media.frame.refresh", json::Value::object());
             lock.lock();
-            const auto post_refresh_ms = milliseconds(after_app_launch ? 6000 : 2300);
+            const auto post_refresh_ms = milliseconds(after_app_launch ? 1800 : 900);
             if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
                 s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + post_refresh_ms), [&] {
                     return ready() || s->privacy_blocked_locked() || stopped();
                 });
             }
-            if (!after_app_launch && !ready() && !s->privacy_blocked_locked() && !stopped() &&
-                steady_clock::now() < deadline) {
+            if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
                 // Retry one refresh before aborting when heavy apps (e.g. Word/Chrome) slow display UIA scans.
-                const auto extra_ms = milliseconds(s->capture_mode == "screen" ? 3700 : 2200);
+                const auto extra_ms = milliseconds(after_app_launch ? 1200 : (s->capture_mode == "screen" ? 900 : 600));
                 lock.unlock();
                 s->send_envelope("media.frame.refresh", json::Value::object());
                 lock.lock();
-                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + extra_ms), [&] {
-                    return ready() || s->privacy_blocked_locked() || stopped();
-                });
+                if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
+                    s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + extra_ms), [&] {
+                        return ready() || s->privacy_blocked_locked() || stopped();
+                    });
+                }
             }
         }
     }
     if (wait_for_frame && prefer_changed && ready() && s->ring.back().changed_rect.empty() &&
         !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
-        const auto grace = s->capture_mode == "screen" ? milliseconds(120) : milliseconds(60);
+        const auto grace = s->capture_mode == "screen" ? milliseconds(80) : milliseconds(40);
         const auto grace_end = std::min(deadline, steady_clock::now() + grace);
         s->state_cv.wait_until(lock, grace_end, [&] {
             return (ready() && !s->ring.back().changed_rect.empty()) || s->privacy_blocked_locked() || stopped();
@@ -2755,7 +2756,7 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
             s->send_envelope("media.frame.refresh", json::Value::object());
             lock.lock();
             if (!s->privacy_blocked_locked() && !ready() && !stopped() && steady_clock::now() < deadline) {
-                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(1500)), [&] {
+                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(900)), [&] {
                     return ready() || s->privacy_blocked_locked() || stopped();
                 });
             }
@@ -3004,7 +3005,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 std::lock_guard<std::mutex> lock(s->state_mu);
                 return s->capture_mode == "screen";
             }();
-            const int feedback_budget_ms = feedback ? (screen_scope ? 900 : 120) : 0;
+            const int feedback_budget_ms = feedback ? (screen_scope ? 300 : 120) : 0;
             auto res = dispatch_lines(s, one, std::nullopt, needs_table ? expected_table : "", nullptr, 60,
                                       feedback_budget_ms, 0, browser_guard
                                           ? (browser_guard->kind == planner::BrowserGuard::Kind::fill ? "填写网址" : "按下回车")
