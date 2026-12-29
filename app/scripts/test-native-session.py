@@ -968,7 +968,7 @@ def mcp_presence(binary):
             marker = root / f".ex-c-use/clients/codex.{proc.pid}.ready"
             try:
                 assert not marker.exists()
-                assert call(1, "initialize")["serverInfo"] == {"name": "ex_c_use", "version": "1.3.25-cpp20"}
+                assert call(1, "initialize")["serverInfo"] == {"name": "ex_c_use", "version": "1.3.26-cpp20"}
                 tools = call(2, "tools/list")["tools"]
                 assert len({tool["name"] for tool in tools if tool["name"].startswith("ex_c_use_")}) == 14
                 by_name = {tool["name"]: tool["inputSchema"] for tool in tools}
