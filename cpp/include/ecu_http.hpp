@@ -14,6 +14,13 @@ struct Response {
     std::string error;
 };
 
+// Scoped to one synchronous post. Set protocol_stop only by the stream parser
+// on a validated terminal event. Connection reuse is unknown without metrics.
+struct SSETransfer {
+    bool protocol_stop = false;
+    int reused = -1;
+};
+
 /// One connection pool for one planner task. No shared cookies, cache or credentials.
 class SSESession {
 public:
@@ -25,7 +32,10 @@ public:
     long post(const std::string& url, const std::map<std::string, std::string>& headers,
               const std::string& body, double timeout_seconds,
               const std::function<bool(const std::string&)>& on_line,
-              const std::atomic<bool>* cancelled, std::string* error_out);
+              const std::atomic<bool>* cancelled, std::string* error_out,
+              SSETransfer* transfer = nullptr);
+    // Zero-payload async HEAD to warm this session's TCP+TLS pool (no keys, cookies or desktop data).
+    void preconnect(const std::string& url);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

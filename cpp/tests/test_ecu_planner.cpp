@@ -9,6 +9,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -198,7 +199,7 @@ private:
                           "data: {\"type\":\"message_stop\"}\n\n";
                 } else if (req.find("streamGenerateContent") != std::string::npos) {
                     // Gemini SSE format
-                    sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done \\\"gemini ok\\\"\\n\"}]}}]}\n\n";
+                    sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"click 1 2\\n\"},{\"thought\":\"true\",\"text\":\"press return\\n\"},{\"thought\":false,\"text\":\"done \\\"gemini ok\\\"\\n\"}]}}]}\n\n";
                 } else if (req.find("\"model\":\"route-test\"") != std::string::npos &&
                            req.find("已操作，请根据更新后的画面核对") != std::string::npos) {
                     assert(req.find("drive click 8 9") == std::string::npos);
@@ -590,7 +591,7 @@ void test_planner_sse_backends() {
         [&](const std::string& l) { gem_lines.push_back(l); return true; },
         cancel, nullptr);
     assert(err.empty());
-    assert(!gem_lines.empty() && gem_lines[0] == "done \"gemini ok\"");
+    assert(gem_lines.size() == 1 && gem_lines[0] == "done \"gemini ok\"");
 
     // Never interpret a valid-looking coordinate prefix as a complete action.
     for (const auto* name : {"incomplete-test", "refused-test", "invalid-test"}) {
@@ -893,6 +894,24 @@ void test_compound_macros_and_thinking() {
         assert((lines == std::vector<std::string>{"press cmd+l", "type \"https://example.com\"", "press return"}));
         assert((skips == std::vector<bool>{false, false, false}));
         assert((guards == std::vector<std::string>{"", "fill", "submit"}));
+        lines.clear(); guards.clear(); skips.clear();
+        res = run_script("openai:gpt-test", "auto", "打开 https://example.com", guarded,
+                         {"goto_user_url", "goto_user_url", "done \"ok\""}, ok_exec, lines, skips, guards);
+        assert((lines == std::vector<std::string>{"press cmd+l", "type \"https://example.com\"", "press return"}));
+        assert((guards == std::vector<std::string>{"", "fill", "submit"}));
+        assert((skips == std::vector<bool>{false, false, false}));
+        for (const auto* task : {"打开 https://a.example 和 https://b.example", "打开 https://a@b.example", "请看页面"}) {
+            lines.clear(); guards.clear(); skips.clear();
+            run_script("openai:gpt-test", "auto", task, guarded,
+                       {"goto_user_url", "done \"ok\""}, ok_exec, lines, skips, guards);
+            assert(lines.empty());
+        }
+        for (auto off : {make_frame("Chrome", true, false), make_frame("Editor", true, true)}) {
+            lines.clear(); guards.clear(); skips.clear();
+            run_script("openai:gpt-test", "auto", "打开 https://example.com", off,
+                       {"goto_user_url", "done \"ok\""}, ok_exec, lines, skips, guards);
+            assert(lines.empty());
+        }
     }
     // 5. DeepSeek thinking fast path, HTTP 400 fallback, and reconsidering disable
     {
@@ -1011,7 +1030,254 @@ void test_compound_macros_and_thinking() {
     ::unsetenv("OPENAI_API_KEY");
 }
 
+static void test_turn_metrics() {
+    using namespace ecu::planner;
+    assert(classify_refusal("stale_target", "window") == Refusal::window_changed);
+    assert(classify_refusal("stale_target", "bounds") == Refusal::bounds);
+    assert(classify_refusal("stale_target", "identity") == Refusal::identity);
+    assert(classify_refusal("stale_target", "sequence") == Refusal::sequence);
+    assert(classify_refusal("stale_frame: 尺寸变化") == Refusal::geometry);
+    assert(classify_refusal("stale_table: unknown") == Refusal::table);
+    assert(classify_refusal("stale_frame: 隐私") == Refusal::privacy);
+    assert(classify_refusal("stale_target", "region") == Refusal::region);
+    TurnMetrics m;
+    const auto now = TurnMetrics::Clock::now();
+    m.start = m.request = now - std::chrono::milliseconds(20);
+    m.previous_batch = now - std::chrono::milliseconds(400);
+    m.previous_result = now - std::chrono::milliseconds(200);
+    m.token("");
+    assert(m.ttft_ms < 0);
+    m.token("DO_NOT_LOG_TOKEN");
+    const auto first = m.ttft_ms;
+    m.token("second");
+    assert(first >= 20 && first == m.ttft_ms);
+    m.record_action(now, 0, false);
+    assert(m.commands == 0 && m.first_ms == -1);
+    m.record_action(now, 0, true);
+    assert(m.batch_gap_ms == 400 && m.decision_ms == 200 && m.dispatch_ms == 20);
+    m.record_action(TurnMetrics::Clock::now(), 0, true);
+    assert(m.commands == 2 && m.attempts == 3 && m.last_ms >= m.first_ms && m.gap_ms >= 0);
+    m.batch_hit = 1;
+    m.input_tokens = 1200;
+    m.cached_tokens = 900;
+    m.output_tokens = 16;
+    m.fail(classify_refusal("stale_target: https://secret.example", "PRIVATE_FIELD"));
+    m.fail(Refusal::blocked);
+    char line[768];
+    const int n = m.format(line, sizeof line, 2);
+    assert(n > 0 && static_cast<size_t>(n) < sizeof line);
+    const std::string_view row(line);
+    assert(row.ends_with("refusal_code=stale_target\n") && row.find("cmds_in_batch=2") != row.npos);
+    assert(row.find("batch_hit=1 input_tokens=1200 cached_tokens=900 output_tokens=16") != row.npos);
+    for (const char* secret : {"DO_NOT_LOG_TOKEN","secret.example","PRIVATE_FIELD"})
+        assert(row.find(secret) == row.npos);
+
+    // Stable prompt prefix across resolution drift (maximizes cross-provider KV cache reuse).
+    FrameSnapshot f1, f2;
+    f1.width = 800; f1.height = 600; f1.app_only = true; f1.target_app = "WPS";
+    f1.native_table_id = "t1"; f1.native_controls_text = "#1 TextArea";
+    f2 = f1; f2.width = 1280; f2.height = 874;
+    assert(build_system_prompt(800, 600, "background", {}, &f1, false) ==
+           build_system_prompt(1280, 874, "background", {}, &f2, false));
+}
+
+static void test_intra_batch_el_type_and_fallbacks() {
+    using namespace ecu::planner;
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(srv >= 0);
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    assert(::listen(srv, 16) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    const int port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> ant_calls{0}, oai_calls{0};
+    std::thread server([&] {
+        while (!stop.load()) {
+            pollfd pfd{srv, POLLIN, 0};
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cfd = ::accept(srv, nullptr, nullptr);
+            if (cfd < 0) continue;
+            std::string req;
+            char buf[4096];
+            size_t need = 0, hdr_end = std::string::npos;
+            for (int i = 0; i < 64; ++i) {
+                pollfd rfd{cfd, POLLIN, 0};
+                if (::poll(&rfd, 1, 100) <= 0) break;
+                ssize_t n = ::read(cfd, buf, sizeof(buf));
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (hdr_end == std::string::npos) {
+                    hdr_end = req.find("\r\n\r\n");
+                    if (hdr_end != std::string::npos) {
+                        auto cl = req.find("Content-Length:");
+                        if (cl == std::string::npos) cl = req.find("content-length:");
+                        if (cl != std::string::npos) need = static_cast<size_t>(std::atoi(req.c_str() + cl + 15));
+                    }
+                }
+                if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + need) break;
+            }
+            std::string resp;
+            if (req.find("/v1/messages") != std::string::npos) {
+                const int k = ++ant_calls;
+                if (k == 1) {
+                    assert(req.find("cache_control") != std::string::npos);
+                    const std::string body = "{\"error\":{\"message\":\"unknown field cache_control\"}}";
+                    resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                } else {
+                    assert(req.find("cache_control") == std::string::npos);
+                    const std::string sse =
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":60}}}\n\n"
+                        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"done \\\"ok\\\"\\n\"}}\n\n"
+                        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n"
+                        "data: {\"type\":\"message_stop\"}\n\n";
+                    resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                           std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+                }
+            } else {
+                const int k = ++oai_calls;
+                if (req.find("fallback-stream-opt") != std::string::npos && k == 1) {
+                    assert(req.find("stream_options") != std::string::npos);
+                    const std::string body = "{\"error\":{\"message\":\"unknown parameter stream_options\"}}";
+                    resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " +
+                           std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                } else {
+                    const bool is_turn1 = req.find("执行结果") == std::string::npos;
+                    std::string content = is_turn1
+                        ? "type #5 \\\"杭州\\\"\\ntype #6 \\\"蓝色\\\"\\n"
+                        : "done \\\"已填\\\"\\n";
+                    if (req.find("same-id-batch") != std::string::npos && is_turn1) {
+                        content = "type #5 \\\"甲\\\"\\ntype #5 \\\"乙\\\"\\n";
+                    }
+                    const std::string sse =
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + content + "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":14,\"prompt_cache_hit_tokens\":640}}\n\n"
+                        "data: [DONE]\n\n";
+                    resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                           std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+                }
+            }
+            ::send(cfd, resp.data(), resp.size(), 0);
+            ::close(cfd);
+        }
+    });
+
+    const std::string base = "http://127.0.0.1:" + std::to_string(port) + "/v1";
+    ::setenv("ANTHROPIC_BASE_URL", base.c_str(), 1);
+    ::setenv("ANTHROPIC_API_KEY", "test-key", 1);
+    ::setenv("DEEPSEEK_BASE_URL", base.c_str(), 1);
+    ::setenv("DEEPSEEK_API_KEY", "test-key", 1);
+
+    // 1. Anthropic cache_control 400 fallback + usage parsing
+    {
+        TurnMetrics tm;
+        PlannerHost host;
+        host.timing = &tm;
+        host.observe = [](std::string&) -> std::optional<FrameSnapshot> {
+            FrameSnapshot f; f.seq = 1; f.width = 800; f.height = 600; f.jpeg_b64 = "AA=="; return f;
+        };
+        TaskRequest req;
+        req.provider_spec = "anthropic:claude-test";
+        req.mode = "background";
+        req.text = "test";
+        req.max_turns = 2;
+        std::atomic<bool> cancel{false};
+        auto res = run_task_loop(req, host, cancel);
+        assert(res.status == "done" && ant_calls.load() == 2);
+        assert(tm.input_tokens == 160 && tm.cached_tokens == 60);
+    }
+
+    // 2. Intra-batch independent el_type skips intermediate feedback wait; same #N does not;
+    //    also verifies DeepSeek stream_options 400 fallback + usage/cache parsing.
+    for (const char* model : {"fallback-stream-opt", "same-id-batch"}) {
+        oai_calls = 0;
+        std::vector<bool> skips;
+        bool next_skip = false;
+        TurnMetrics tm;
+        PlannerHost host;
+        host.timing = &tm;
+        host.set_next_feedback_skip = [&](bool skip) { next_skip = skip; };
+        host.observe = [](std::string&) -> std::optional<FrameSnapshot> {
+            FrameSnapshot f; f.seq = 1; f.width = 800; f.height = 600; f.jpeg_b64 = "AA==";
+            f.app_only = true; f.native_table_id = "t1"; f.native_controls_text = "#5 TextField\n#6 TextField";
+            return f;
+        };
+        host.execute_line = [&](const std::string&, const std::string&, const std::string&, const BrowserGuard*) {
+            skips.push_back(std::exchange(next_skip, false));
+            return ActionReply{ActionReply::State::executed, "ok", true};
+        };
+        TaskRequest req;
+        req.provider_spec = std::string("deepseek:") + model;
+        req.mode = "background";
+        req.text = "填写两项，不提交";
+        req.max_turns = 3;
+        std::atomic<bool> cancel{false};
+        auto res = run_task_loop(req, host, cancel);
+        assert(res.status == "done");
+        if (std::string_view(model) == "fallback-stream-opt") {
+            assert((skips == std::vector<bool>{true, false}));
+        } else {
+            assert((skips == std::vector<bool>{false, false}));
+        }
+        assert(tm.input_tokens == 800 && tm.cached_tokens == 640 && tm.output_tokens == 14);
+    }
+
+    // 3. Unbuffered streaming provider (openai:) skips inline feedback on clean
+    //    distinct el_type lines and blocks a follow-up press return until reobserve.
+    {
+        ::setenv("OPENAI_BASE_URL", base.c_str(), 1);
+        ::setenv("OPENAI_API_KEY", "test-key", 1);
+        oai_calls = 0;
+        std::vector<std::string> ran;
+        std::vector<bool> skips;
+        bool next_skip = false;
+        TurnMetrics tm;
+        PlannerHost host;
+        host.timing = &tm;
+        host.set_next_feedback_skip = [&](bool skip) { next_skip = skip; };
+        host.observe = [](std::string&) -> std::optional<FrameSnapshot> {
+            FrameSnapshot f; f.seq = 1; f.width = 800; f.height = 600; f.jpeg_b64 = "AA==";
+            f.app_only = true; f.native_table_id = "t1"; f.native_controls_text = "#5 TextField\n#6 TextField";
+            return f;
+        };
+        host.execute_line = [&](const std::string& line, const std::string&, const std::string&, const BrowserGuard*) {
+            ran.push_back(line);
+            skips.push_back(std::exchange(next_skip, false));
+            return ActionReply{ActionReply::State::executed, "ok", true};
+        };
+        TaskRequest req;
+        req.provider_spec = "openai:stream-batch";
+        req.mode = "background";
+        req.text = "填写两项，不提交";
+        req.max_turns = 3;
+        std::atomic<bool> cancel{false};
+        auto res = run_task_loop(req, host, cancel);
+        assert(res.status == "done");
+        assert((skips == std::vector<bool>{true, true}));
+        assert(ran.size() == 2 && tm.batch_hit == 0); // turn 2 overwrites tm
+        ::unsetenv("OPENAI_BASE_URL");
+        ::unsetenv("OPENAI_API_KEY");
+    }
+
+    stop = true;
+    ::close(srv);
+    server.join();
+    ::unsetenv("ANTHROPIC_BASE_URL");
+    ::unsetenv("ANTHROPIC_API_KEY");
+    ::unsetenv("DEEPSEEK_BASE_URL");
+    ::unsetenv("DEEPSEEK_API_KEY");
+}
+
 int main() {
+    test_turn_metrics();
+    test_intra_batch_el_type_and_fallbacks();
     test_notes_and_cli();
     test_live_backpressure();
     test_live_controller_fake();

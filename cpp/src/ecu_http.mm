@@ -104,6 +104,9 @@ didCompleteWithError:(NSError*)error {
 @end
 
 @interface EcuSSEDelegate : NSObject <NSURLSessionDataDelegate>
+@property (nonatomic, assign) ecu::http::SSETransfer* transfer;
+@property (nonatomic, assign) BOOL preserveHTTP1;
+@property (nonatomic, assign) BOOL receivedHTTP1;
 @property (nonatomic, assign) std::function<bool(const std::string&)> onLine;
 @property (nonatomic, assign) const std::atomic<bool>* cancelled;
 @property (nonatomic, assign) long statusCode;
@@ -123,6 +126,10 @@ didCompleteWithError:(NSError*)error {
     BOOL _isStream;
     std::atomic_bool _aborted;
     std::atomic_bool _timedOut;
+    // _drainUntil is guarded by _mu. The byte budget is used only on
+    // the serial delegate queue. No post-stop data reaches the parser.
+    std::chrono::steady_clock::time_point _drainUntil;
+    NSUInteger _drainBudget;
 }
 
 // Streamed requests contain the shared image and a provider credential.
@@ -148,6 +155,16 @@ didCompleteWithError:(NSError*)error {
     return self;
 }
 
+- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task
+        didFinishCollectingMetrics:(NSURLSessionTaskMetrics*)metrics {
+    // Read only transport flags. Never retain the request, URL or headers.
+    NSURLSessionTaskTransactionMetrics* tx = metrics.transactionMetrics.lastObject;
+    if (_transfer && tx) {
+        _transfer->reused = tx.isReusedConnection ? 1 : 0;
+        _receivedHTTP1 = [tx.networkProtocolName.lowercaseString hasPrefix:@"http/1."];
+    }
+}
+
 - (void)URLSession:(NSURLSession*)session
           dataTask:(NSURLSessionDataTask*)dataTask
 didReceiveResponse:(NSURLResponse*)response
@@ -170,6 +187,10 @@ didReceiveResponse:(NSURLResponse*)response
           dataTask:(NSURLSessionDataTask*)dataTask
     didReceiveData:(NSData*)data {
     (void)session;
+    if (_drainBudget && data.length < _drainBudget && !(_cancelled && _cancelled->load())) {
+        _drainBudget -= data.length;
+        return;
+    }
     if (_aborted.load() || (_cancelled && _cancelled->load())) {
         _aborted = YES;
         [dataTask cancel];
@@ -193,11 +214,23 @@ didReceiveResponse:(NSURLResponse*)response
         std::string line = _carry.substr(pos, end - pos);
         pos = nl + 1;
         if (_onLine && !_onLine(line)) {
-            _aborted = true;
-            // A complete protocol stop is enough. Let a fully received
-            // response finish normally so its TCP connection stays reusable.
-            const int64_t length = dataTask.countOfBytesExpectedToReceive;
-            if (length < 0 || dataTask.countOfBytesReceived < length) [dataTask cancel];
+            const auto length = dataTask.countOfBytesExpectedToReceive;
+            const bool stopped = _aborted.exchange(true);
+            // An HTTP/1.1 chunk terminator often arrives just after a validated
+            // SSE stop. Cancelling now would discard the pooled TLS connection.
+            // Never drain an early action boundary, a parse failure or a stop.
+            if (!stopped && _preserveHTTP1 && length < 0 && _transfer && _transfer->protocol_stop &&
+                !(_cancelled && _cancelled->load())) {
+                _drainBudget = 4096;
+                _carry.clear();
+                {
+                    std::lock_guard<std::mutex> lock(_mu);
+                    _drainUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
+                }
+                _cv.notify_all();
+            } else if (length < 0 || dataTask.countOfBytesReceived < length) {
+                [dataTask cancel];
+            }
             return;
         }
     }
@@ -223,6 +256,7 @@ didCompleteWithError:(NSError*)error {
         if (_timedOut) _errorText = @"请求超时";
         else if (error && !_aborted) _errorText = error.localizedDescription;
         _onLine = {};
+        _transfer = nullptr;
         _done = YES;
     }
     _cv.notify_all();
@@ -233,8 +267,17 @@ didCompleteWithError:(NSError*)error {
                           std::chrono::milliseconds(static_cast<int64_t>(timeoutSeconds * 1000.0));
     std::unique_lock<std::mutex> lock(_mu);
     while (!_done) {
-        const bool expired = std::chrono::steady_clock::now() >= deadline;
-        if ((expired || (_cancelled && _cancelled->load())) && !_aborted.exchange(true)) {
+        const auto now = std::chrono::steady_clock::now();
+        const bool expired = now >= deadline;
+        const bool cancelled = _cancelled && _cancelled->load();
+        if (_drainUntil != std::chrono::steady_clock::time_point{}) {
+            if (!expired && !cancelled && now < _drainUntil) {
+                _cv.wait_until(lock, std::min(deadline, _drainUntil));
+                continue;
+            }
+            _drainUntil = {};
+            [task cancel];
+        } else if ((expired || cancelled) && !_aborted.exchange(true)) {
             _timedOut = expired;
             [task cancel];
         }
@@ -374,6 +417,8 @@ Response run_sync(const std::string& url,
 
 struct SSESession::Impl {
     NSURLSession* session;
+    NSURLSessionDataTask* warmup = nil;
+    bool http1 = false;
     Impl() {
         @autoreleasepool {
             auto* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -387,11 +432,39 @@ struct SSESession::Impl {
             session = [NSURLSession sessionWithConfiguration:cfg delegate:nil delegateQueue:q];
         }
     }
-    ~Impl() { @autoreleasepool { [session invalidateAndCancel]; } }
+    ~Impl() { @autoreleasepool { [warmup cancel]; [session invalidateAndCancel]; } }
 };
 
 SSESession::SSESession() = default;
 SSESession::~SSESession() = default;
+
+void SSESession::preconnect(const std::string& url) {
+    @autoreleasepool {
+        NSString* nsUrl = [NSString stringWithUTF8String:url.c_str()];
+        NSURL* u = nsUrl ? [NSURL URLWithString:nsUrl] : nil;
+        NSString* scheme = u.scheme.lowercaseString;
+        if (!u || ![scheme isEqualToString:@"https"]) return;
+        NSString* host = u.host.lowercaseString;
+        if (!host || [host isEqualToString:@"localhost"]) return;
+        const char* chost = host.UTF8String;
+        struct in_addr ip4{};
+        struct in6_addr ip6{};
+        if (chost && ((inet_pton(AF_INET, chost, &ip4) == 1 && (ntohl(ip4.s_addr) >> 24) == 127) ||
+                      (inet_pton(AF_INET6, chost, &ip6) == 1 && IN6_IS_ADDR_LOOPBACK(&ip6)))) {
+            return;
+        }
+        if (!impl_) impl_ = std::make_unique<Impl>();
+        NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:2.5];
+        req.HTTPMethod = @"HEAD";
+        EcuSSEDelegate* delegate = [[EcuSSEDelegate alloc] initWithCallback:{} cancelled:nullptr];
+        NSURLSessionDataTask* task = [impl_->session dataTaskWithRequest:req];
+        task.delegate = delegate;
+        impl_->warmup = task;
+        [task resume];
+    }
+}
 
 long post_sse_stream(const std::string& url,
                      const std::map<std::string, std::string>& headers,
@@ -407,7 +480,7 @@ long SSESession::post(const std::string& url,
                      double timeout_seconds,
                      const std::function<bool(const std::string& line)>& on_line,
                      const std::atomic<bool>* cancelled,
-                     std::string* error_out) {
+                     std::string* error_out, SSETransfer* transfer) {
     @autoreleasepool {
         NSMutableURLRequest* req = build_request(url, "POST", headers, &body, timeout_seconds);
         if (!req) {
@@ -416,10 +489,17 @@ long SSESession::post(const std::string& url,
         }
         if (!impl_) impl_ = std::make_unique<Impl>();
         EcuSSEDelegate* delegate = [[EcuSSEDelegate alloc] initWithCallback:on_line cancelled:cancelled];
+        if (transfer) *transfer = {};
+        delegate.transfer = transfer;
+        // Plain loopback servers normally speak HTTP/1.1. For HTTPS, wait
+        // only after seeing HTTP/1.x on this same origin's pooled session.
+        // Multiplexed services need no delay to reuse the connection.
+        delegate.preserveHTTP1 = impl_->http1 || [req.URL.scheme.lowercaseString isEqualToString:@"http"];
         NSURLSessionDataTask* task = [impl_->session dataTaskWithRequest:req];
         task.delegate = delegate;
         [task resume];
         [delegate waitUntilDoneWithTimeout:timeout_seconds task:task];
+        impl_->http1 = delegate.receivedHTTP1;
         if (error_out) {
             if (delegate.errorText && delegate.errorText.UTF8String) {
                 *error_out = delegate.errorText.UTF8String;

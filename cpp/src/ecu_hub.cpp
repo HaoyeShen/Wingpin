@@ -1681,6 +1681,39 @@ std::optional<int64_t> enclosing_native_window(const json::Value& windows, int64
     return candidate;
 }
 
+// A shorthand for verbatim input must not infer the target from arbitrary
+// page text. Require an unambiguous, numbered, fully visible native field.
+int64_t sole_native_edit(const json::Value& table, int width, int height, size_t limit) {
+    const auto* rows = table.get("elements");
+    const auto* cut = table.get("truncated");
+    if ((cut && (!cut->is_bool() || cut->as_bool())) ||
+        !rows || !rows->is_array() || rows->as_array().size() > limit) return 0;
+    int64_t edit = 0;
+    std::set<int64_t> ids;
+    for (const auto& row : rows->as_array()) {
+        const auto* n = row.get("n");
+        if (!n || !n->is_int() || n->as_int() <= 0 || n->as_int() > INT32_MAX ||
+            !ids.insert(n->as_int()).second) return 0;
+        const auto* role = row.get("role");
+        if (!role || !role->is_string() || role->as_string() == "AXSecureTextField") return 0;
+        if (role->as_string() != "AXTextField" && role->as_string() != "AXTextArea") continue;
+        const auto* enabled = row.get("enabled");
+        if (edit || (enabled && (!enabled->is_bool() || !enabled->as_bool()))) return 0;
+        // Require a blank target whenever the control reports a value.
+        if (const auto* val = row.get("value"); val && !val->is_null()) {
+            if (!val->is_string() || !val->as_string().empty()) return 0;
+        }
+        const auto inside = [&](const char* origin, const char* size, int extent) {
+            auto a = row.get(origin), b = row.get(size);
+            return a && b && a->is_int() && b->is_int() && a->as_int() >= 0 &&
+                   b->as_int() > 0 && b->as_int() <= extent && a->as_int() <= extent - b->as_int();
+        };
+        if (!inside("x", "w", width) || !inside("y", "h", height)) return 0;
+        edit = n->as_int();
+    }
+    return edit;
+}
+
 std::string format_native_controls_for_planner(const json::Value& nt,
         int64_t window, std::vector<planner::CheckboxRow>& boxes, size_t max_items = 60) {
     boxes.clear();
@@ -2565,7 +2598,9 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
         treq.mode = mode_snap;
         treq.max_turns = max_turns;
         treq.max_seconds = max_seconds;
+        ecu::planner::TurnMetrics timing;
         ecu::planner::PlannerHost host;
+        host.timing = &timing;
         host.owner_conversation = local_input && s->owner;
         host.refusal_limit = [s, max_consecutive_refusals] {
             std::lock_guard lock(s->state_mu);
@@ -2579,6 +2614,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             : std::chrono::steady_clock::time_point::max();
         int64_t planned_generation = -1;
         PlannedFrame plan;
+        plan.timing = &timing;
         std::optional<uint64_t> after_seq = reply_frame;
         double captured_after = -1;
         bool after_app_launch = false;
@@ -2627,28 +2663,36 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                         ax_retry_after = steady_clock::now() + seconds(4);
                     return response;
                 };
-                auto win_res = query("native_windows", std::nullopt, 40);
-                if (const auto* wval = win_res.get("value"); wval && wval->is_object() && !token->load()) {
-                    if (auto picked = pick_planner_window(*wval, frame.target_app)) {
-                        auto ctl_res = query("native_controls", picked->first, 80);
-                        if (const auto* err = ctl_res.get("error");
-                            err && err->as_string_or("") == "window_accessibility_unavailable" &&
-                            frame.app_only && !frame.target_app.empty() && !token->load()) {
-                            if (auto parent = enclosing_native_window(*wval, picked->first))
-                                ctl_res = query("native_controls", *parent, 80);
+                auto apply_controls = [&](const json::Value& cval, const std::string& label, int64_t fallback_win) {
+                    if (const auto* nt = cval.get("native_table"); nt && nt->is_object()) {
+                        const std::string tid = nt->get("table") ? nt->get("table")->as_string_or("") : "";
+                        const auto* selected = cval.get("selected_window");
+                        const auto* id = selected ? selected->get("id") : nullptr;
+                        const auto window = id && id->is_int() ? id->as_int() : fallback_win;
+                        const std::string formatted = format_native_controls_for_planner(*nt, window, frame.checkboxes, 60);
+                        if (!tid.empty() && !formatted.empty()) {
+                            frame.native_table_id = tid;
+                            frame.native_window_label = label;
+                            frame.native_controls_text = formatted;
+                            frame.sole_edit = sole_native_edit(*nt, frame.width, frame.height, 60);
+                            return true;
                         }
-                        if (const auto* cval = ctl_res.get("value"); cval && cval->is_object() && !token->load()) {
-                            if (const auto* nt = cval->get("native_table"); nt && nt->is_object()) {
-                                const std::string tid = nt->get("table") ? nt->get("table")->as_string_or("") : "";
-                                const auto* selected = cval->get("selected_window");
-                                const auto* id = selected ? selected->get("id") : nullptr;
-                                const auto window = id && id->is_int() ? id->as_int() : 0;
-                                const std::string formatted = format_native_controls_for_planner(*nt, window, frame.checkboxes, 60);
-                                if (!tid.empty() && !formatted.empty()) {
-                                    frame.native_table_id = tid;
-                                    frame.native_window_label = picked->second;
-                                    frame.native_controls_text = formatted;
-                                }
+                    }
+                    return false;
+                };
+                if (!token->load()) {
+                    auto win_res = query("native_windows", std::nullopt, 40);
+                    if (const auto* wval = win_res.get("value"); wval && wval->is_object() && !token->load()) {
+                        if (auto picked = pick_planner_window(*wval, frame.target_app)) {
+                            auto ctl_res = query("native_controls", picked->first, 80);
+                            if (const auto* err = ctl_res.get("error");
+                                err && err->as_string_or("") == "window_accessibility_unavailable" &&
+                                frame.app_only && !frame.target_app.empty() && !token->load()) {
+                                if (auto parent = enclosing_native_window(*wval, picked->first))
+                                    ctl_res = query("native_controls", *parent, 80);
+                            }
+                            if (const auto* cval = ctl_res.get("value"); cval && cval->is_object() && !token->load()) {
+                                apply_controls(*cval, picked->second, picked->first);
                             }
                         }
                     }
@@ -2658,9 +2702,19 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                     frame.native_table_id.clear();
                     frame.native_window_label.clear();
                     frame.native_controls_text.clear();
+                    frame.sole_edit = 0;
                     frame.checkboxes.clear();
                 }
             }
+        };
+        host.newer_mapping_ready = [s, &plan, &planned_generation] {
+            std::lock_guard lock(s->state_mu);
+            if (s->ring.empty() || s->privacy_blocked_locked() || s->hold_generation != planned_generation ||
+                s->stop_generation != plan.stop_generation || s->geometry_pending.load() ||
+                s->geometry_generation.load() == plan.geometry_generation) return false;
+            const auto& f = s->ring.back();
+            return f.seq > plan.seq && f.hold_generation == planned_generation &&
+                   f.width > 0 && f.height > 0 && !f.raw_jpeg.empty();
         };
         host.frame_current = [s, &planned_generation] {
             std::lock_guard lock(s->state_mu);
@@ -2670,6 +2724,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             (const std::string& line, const std::string& route, const std::string& expected_table,
              const planner::BrowserGuard* browser_guard) -> planner::ActionReply {
             using State = planner::ActionReply::State;
+            auto& timing = *plan.timing;
             auto parsed = ecu::commands::parse_line(line);
             const bool needs_table = parsed && std::holds_alternative<ecu::commands::ParsedCommand>(*parsed) &&
                                      std::get<ecu::commands::ParsedCommand>(*parsed).is_element_ref();
@@ -2677,6 +2732,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             const bool guide_point = guide && needs_table &&
                 std::get<ecu::commands::ParsedCommand>(*parsed).verb == "el_point";
             if (needs_table && expected_table.empty() && !guide_point) {
+                timing.fail(planner::Refusal::table);
                 return {State::refused, "确认没有发送，当前画面未提供可用原生控件表，请改用像素坐标操作。"};
             }
             bool k_open = false;
@@ -2702,11 +2758,12 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                                       "", false, k_open, true, e_out, token.get(), planned_generation, route,
                                       false, {}, false, false, {}, &plan, browser_guard);
             if (!e_out.empty()) {
+                timing.fail(planner::classify_refusal(e_out));
                 if (e_out.starts_with("stale_frame:")) {
-                    return {State::refused, "确认没有发送，画面映射已变化，请核对最新画面后继续。"};
+                    return {State::refused, "确认没有发送，画面映射已变化，请核对最新画面后继续。", std::nullopt, true};
                 }
                 if (e_out.starts_with("stale_table")) {
-                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时重新观察或暂停，不能猜测坐标。"};
+                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时重新观察或暂停，不能猜测坐标。", std::nullopt, true};
                 }
                 return {State::interrupted, e_out};
             }
@@ -2720,45 +2777,33 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 return s->capture_mode == "app" || !s->target_app.empty();
             };
             if (automatic && value->get("route_refused") && value->get("route_refused")->as_bool()) {
-                std::cerr << "ecu-hub builtin action route_refused\n" << std::flush;
+                timing.fail(planner::Refusal::route);
                 if (app_only())
                     return {State::refused, "确认没有发送。仅共享一个应用，请使用窗口内的控件或应用内快捷键。"};
                 return {State::refused, "后台不支持此系统快捷键，确认没有发送。优先用窗口内的控件，确需前台时才用 drive。"};
             }
-            auto sanitize_log_reason = [](std::string_view raw) -> std::string {
-                std::string out;
-                out.reserve(std::min<size_t>(raw.size(), 96));
-                for (size_t i = 0; i < raw.size() && out.size() < 96; ++i) {
-                    if (raw.substr(i).starts_with("http://") || raw.substr(i).starts_with("https://")) break;
-                    const unsigned char c = static_cast<unsigned char>(raw[i]);
-                    if (c == '\n' || c == '\r' || c == '"' || c == '\'') break;
-                    if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
-                }
-                while (!out.empty() && out.back() == ' ') out.pop_back();
-                return out.empty() ? std::string("unspecified") : out;
-            };
             if (value->get("safe_refusal") && value->get("safe_refusal")->as_bool()) {
                 const std::string reason = value->get("refusal_reason")
                     ? value->get("refusal_reason")->as_string_or(reply)
                     : reply;
-                const std::string log_code = (value->get("refusal_reason") && value->get("refusal_reason")->is_string())
-                    ? sanitize_log_reason(value->get("refusal_reason")->as_string())
-                    : std::string("unspecified");
-                std::cerr << "ecu-hub builtin action refused safely: " << log_code << "\n" << std::flush;
+                timing.fail(planner::classify_refusal(reason));
+                if (reason.starts_with("stale_table")) {
+                    return {State::refused, "控件表已过期，未发送。请重新核对新表的唯一控件，不能沿用旧编号。", std::nullopt, true};
+                }
                 if (reason == "replacement_unsupported") {
                     return {State::refused, "当前控件不支持直接替换，确认没有写入。先核对焦点和选区，再选择可用的编辑方式。不要追加或提交。"};
                 }
                 if (browser_guard && reason.starts_with("stale_target")) {
-                    return {State::refused, "未能确认地址栏、网址或窗口，已拦截当前操作。"};
+                    return {State::refused, "未能确认地址栏、网址或窗口，已拦截当前操作。", std::nullopt, true};
                 }
                 if (reason.starts_with("stale_target")) {
                     if (reason.find("no visible target window at this point") != std::string::npos) {
                         if (automatic && !app_only()) {
-                            return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请瞄准目标窗口内部重试，或目标在窗口外时改用 drive 前台。"};
+                            return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请瞄准目标窗口内部重试，或目标在窗口外时改用 drive 前台。", std::nullopt, true};
                         }
-                        return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请核对目标窗口位置并瞄准窗口内坐标重试。"};
+                        return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请核对目标窗口位置并瞄准窗口内坐标重试。", std::nullopt, true};
                     }
-                    return {State::refused, "确认没有发送，页面或窗口在思考期间已变化：" + reason + "。已附最新画面，请核对当前位置后继续。"};
+                    return {State::refused, "确认没有发送，页面或窗口在思考期间已变化：" + reason + "。已附最新画面，请核对当前位置后继续。", std::nullopt, true};
                 }
                 if (reason.starts_with("no_target_app") || reason.starts_with("off_target_") ||
                     reason.starts_with("window coordinates unavailable")) {
@@ -2772,11 +2817,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 return {State::refused, "确认没有发送：" + reason + "。请根据最新画面调整操作。"};
             }
             if (!value->get("executed") || !value->get("executed")->as_bool()) {
-                std::string log_code = "unspecified";
-                if (reply.starts_with(line + " (") && reply.ends_with(')')) {
-                    log_code = sanitize_log_reason(std::string_view(reply).substr(line.size() + 2, reply.size() - line.size() - 3));
-                }
-                std::cerr << "ecu-hub builtin action interrupted: " << log_code << "\n" << std::flush;
+                timing.fail(planner::Refusal::interrupted);
                 // The command echo can contain user input. Return an
                 // actionable diagnosis without copying typed text into notes.
                 if (reply.ends_with(" (replacement_unverified)"))
@@ -2800,7 +2841,10 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 std::get<ecu::commands::ParsedCommand>(*parsed).verb == "open") {
                 after_app_launch = true;
             }
-            return {State::executed, reply, changed};
+            bool exact_verified = false;
+            if (const auto* ev = value->get("exact_verified"); ev && ev->is_bool() && ev->as_bool())
+                exact_verified = true;
+            return {State::executed, reply, changed, false, exact_verified};
         };
         host.on_say = [s, token](const std::string& txt) {
             if (!s->alive.load() || token->load()) return;
@@ -3261,10 +3305,16 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
 
         ecu::json::Value results = ecu::json::Value::array();
         bool any_ok = false;
+        bool all_exact_verified = !prepared.empty();
         double feedback_after = -1;
         uint64_t receipt_seq = 0;
         auto record_success = [&](const PreparedCmd& p, const json::Value& result) {
             any_ok = true;
+            const auto* obs = result.get("observed");
+            const bool item_verified = obs && obs->is_object() &&
+                obs->get("exact_verified") && obs->get("exact_verified")->is_bool() &&
+                obs->get("exact_verified")->as_bool();
+            if (!item_verified) all_exact_verified = false;
             if (want_feedback) {
                 // A fence from a prior item alone cannot cover a later
                 // successful item whose result supplies no usable clock.
@@ -3312,6 +3362,11 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                     ? obs->get("via")->as_string_or("")
                     : "";
                 auto err = r.get("error") ? r.get("error")->as_string_or("failed") : "failed";
+                if (plan && plan->timing) {
+                    const auto* hint = obs ? obs->get("guard_reason") : nullptr;
+                    if (!hint && obs) hint = obs->get("detail");
+                    plan->timing->fail(planner::classify_refusal(err, hint ? hint->as_string_or("") : ""));
+                }
                 if (!is_safe_refusal(err, via)) {
                     all_safe_refusal = false;
                 } else if (first_refusal_reason.empty()) {
@@ -3555,15 +3610,21 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             s->describe_input_locked(out);
         }
         bool fresh = false;
+        if (any_ok) {
+            // Record the frame/clock fence even when an intra-batch step skips
+            // waiting for a screenshot so a later turn never reuses an older frame.
+            const auto after_seq_fence = feedback_after < 0 ? std::max(frame_seq, receipt_seq) : frame_seq;
+            if (plan) out["feedback_after_seq"] = static_cast<int64_t>(after_seq_fence);
+            if (feedback_after >= 0 && client_label == "builtin") out["feedback_after"] = feedback_after;
+        }
         if (after_ms > 0 && any_ok) {
+            const auto feedback_start = Clock::now();
             // A missing client-clock fence must not allow the next model turn
             // to reuse the old picture or a transient frame sent before the ACK.
             // External steps and built-in plans share the same fallback. Only a
             // client capture-time fence can establish that a pre-ACK frame
             // represents the completed action.
             const auto after_seq = feedback_after < 0 ? std::max(frame_seq, receipt_seq) : frame_seq;
-            if (plan) out["feedback_after_seq"] = static_cast<int64_t>(after_seq);
-            if (feedback_after >= 0 && client_label == "builtin") out["feedback_after"] = feedback_after;
             // A later sequence alone may show a transient mouse-down, or a
             // picture already being encoded when the action was dispatched.
             auto eligible = [&](const FrameEntry& f) {
@@ -3664,8 +3725,10 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                     fresh = true;
                 }
             }
+            if (plan && plan->timing) plan->timing->fb_ms += planner::TurnMetrics::ms(feedback_start);
         }
         out["fresh_frame"] = fresh;
+        if (any_ok && all_exact_verified && !saw_failure) out["exact_verified"] = true;
         return make_val(std::move(out));
 }
 

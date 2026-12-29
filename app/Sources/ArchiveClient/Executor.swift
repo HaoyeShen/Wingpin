@@ -7,6 +7,7 @@ import ArchiveCore
 public struct ExecOutcome: Sendable {
     var submittedAt:Double?=nil
     var needsButtonPresentation = false
+    var exactVerified = false
     public var ok: Bool
     public var error: String?
     /// How it was done: "ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events",
@@ -1132,7 +1133,9 @@ public final class Executor {
             // An ambiguous write must never be retried as an append.
             return ExecOutcome(ok: false, error: "replacement_unverified", via: via, postedAt: t)
         }
-        return ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
+        var out = ExecOutcome(ok: true, via: via, postedAt: t, observed: field.summary(), planned: planned)
+        out.exactVerified = true
+        return out
     }
 
     static func normalizeAXText(_ s: String) -> String {
@@ -1308,7 +1311,9 @@ public final class Executor {
             if let after {
                 var obs = field.summary()
                 obs["value"] = after
-                return ExecOutcome(ok: true, via: via, postedAt: t, observed: obs, planned: planned)
+                var out = ExecOutcome(ok: true, via: via, postedAt: t, observed: obs, planned: planned)
+                out.exactVerified = expected != nil && Self.normalizeAXText(after) == expected
+                return out
             }
             guard !invalid, unchanged, !changed, valid(), field.readValue() == initial else {
                 return ExecOutcome(ok: false, error: "interrupted", via: via, postedAt: t)

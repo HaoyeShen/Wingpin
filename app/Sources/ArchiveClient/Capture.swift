@@ -417,6 +417,26 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // drops frames that show no window anyway.
         guard let next = Self.appRegion(pid: pid, in: fullDisplay) else { invalidatePreview(); return }
         guard next != display else { return }
+        updateCrop(next, stream: s)
+    }
+
+    /// A new window may finish its opening animation between creating the
+    /// stream and masking its first frame. The next periodic region poll is
+    /// too late for that frame's first action. Use the mask's own snapshot,
+    /// never infer a new mapping for existing pixels. Only one correction
+    /// is permitted here so continuous resizing cannot starve the stream.
+    var startupCropAdjusted = false
+
+    func startupCrop(area: DisplayGeometry, windows: [ProcessMouse.Hit]) -> DisplayGeometry? {
+        guard seq == 0, !startupCropAdjusted, !regionPending, movingTo == nil,
+              options.guardsFrames, options.cropToTarget, let id = bound, targetPID == id.pid,
+              area == display, area.id == fullDisplay.id,
+              let next = CaptureSource.cropRegion(windows: windows.map(\.bounds), display: fullDisplay),
+              next != area else { return nil }
+        return next
+    }
+
+    private func updateCrop(_ next: DisplayGeometry, stream s: SCStream) {
         invalidatePreview()
         onLog?("capture region \(Self.describe(display)) -> \(Self.describe(next))")
         // Until the new configuration is live, frames are dropped; afterwards
@@ -996,6 +1016,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let fields = secure + replyMasks
             let mapping = Mapping(shotW: width, shotH: height, display: area)
             let windowsList = appWindows(id.pid)
+            if let s = stream, let next = startupCrop(area: area, windows: windowsList) {
+                startupCropAdjusted = true
+                updateCrop(next, stream: s)
+                return
+            }
             let windowRects = CaptureSource.maskRects(windows: windowsList.map(\.bounds), mapping: mapping)
             guard !windowRects.isEmpty else {
                 invalidatePreview()

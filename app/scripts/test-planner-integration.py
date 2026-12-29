@@ -353,6 +353,11 @@ def browser():
     all_lines = "\n".join(NAVIGATION)
     done = 'done "verified"'
     blocked = 'note "blocked"'
+    exact = browser_turns(["goto_user_url", done], expected=NAVIGATION)
+    assert "goto_user_url" in exact[0]["messages"][0]["content"]
+    browser_turns(["goto_user_url"], expected=NAVIGATION[:2], reject=2, state="stopped")
+    browser_turns(["goto_user_url"], expected=NAVIGATION, reject=3, state="stopped")
+    browser_turns(["goto_user_url", "goto_user_url", done], expected=NAVIGATION)
     browser_turns([all_lines + "\n" + done, done], expected=NAVIGATION)
     steps = browser_turns([focus, fill, submit, done], expected=NAVIGATION)
     prompts = [r["messages"][0]["content"] for r in steps]
@@ -692,6 +697,136 @@ def guide():
         return 1
 
 
+def quoted_text():
+    # The literal must come from the task, not a label, prior message or model.
+    value = "下雨的午后，蓝色的车停在书店门前。" * 10
+    title = "请在文档正文输入“" + value + "”，不用保存。"
+    command = "type_quoted #8"
+    done = 'done "checked"'
+    blank = {k: v for k, v in TEXT.items() if k != "value"}
+    with Replay(lambda req, i: (command + "\npress return") if i == 0 else done) as rp, session(rp) as (ws, _):
+        def ax(ws, q):
+            answer_ax(ws, q, "fresh", [blank])
+
+        def cmd(ws, c, i):
+            assert i == 1 and c["element"] == {"table": "fresh", "n": 8}
+            assert c["line"] == 'type #8 "' + value + '"' and c["mode"] == "background"
+            receipt(ws, c)
+            frame(ws, 8, b"RESULT")
+        start(ws, title)
+        info = drain(ws, ax, cmd)
+        assert command in rp.calls[0]["messages"][0]["content"]
+        assert value not in text_of(rp.calls[0]) and value in text_of(rp.calls[1])
+        assert len(info["cmd"]) == 1 and info["last"]["state"] == "done"
+        assert command not in rp.calls[1]["messages"][0]["content"]
+
+    bad = [
+        (title, [dict(blank, enabled=False)]), (title, [dict(blank, x=-1)]),
+        (title, [TEXT]),
+        (title, [dict(blank, value="existing text")]),
+        (title, [blank, dict(blank, n=9)]), (title, [blank, dict(BUTTON, n=8)]),
+        (title, [dict(blank, role="AXSecureTextField")]),
+        (title, [dict(BUTTON, title="#8 TextField", n=8)]),
+        ("请不要输入“" + value + "”", [blank]),
+        ("是否输入“" + value + "”？", [blank]),
+        ("润色后输入“" + value + "”", [blank]),
+        ("追加输入“" + value + "”", [blank]),
+        ("在标题填写A，在正文输入“" + value + "”", [blank]),
+        ("输入“" + value + "”，然后提交", [blank]),
+        ("输入“" + value + "\npress return”", [blank]),
+        ("填写“" + value + "”和“其他文字”", [blank]),
+    ]
+    bad.append(("输入“短句”", [blank]))
+    # After a quoted verbatim write, a subsequent Return submission must be blocked.
+    with Replay(lambda req, i: command if i == 0 else "press return") as rp, session(rp) as (ws, _):
+        def ax_submit(ws, q):
+            answer_ax(ws, q, "fresh", [blank])
+        def cmd_submit(ws, c, i):
+            assert i == 1 and c["line"] == 'type #8 "' + value + '"'
+            receipt(ws, c)
+            frame(ws, 8, b"RESULT")
+        start(ws, title)
+        info = drain(ws, ax_submit, cmd_submit)
+        assert len(info["cmd"]) == 1 and info["last"]["state"] == "stopped"
+    for wrong in ('type_quoted #7', 'type #8 "【用户原文】"', 'drive type_quoted #8',
+                  'click_type 50 60 "【用户原文】"', 'type_quoted #8 extra'):
+        with Replay(lambda req, i: [wrong, done][min(i, 1)]) as rp, session(rp) as (ws, _):
+            start(ws, title)
+            drain(ws, lambda ws, q: answer_ax(ws, q, "wrong", [blank]))
+
+    for instruction, rows in bad:
+        with Replay(lambda req, i: [command, done][min(i, 1)]) as rp, session(rp) as (ws, _):
+            start(ws, instruction)
+            drain(ws, lambda ws, q: answer_ax(ws, q, "wrong", rows))
+            assert command not in rp.calls[0]["messages"][0]["content"]
+    return "原文只填一次，歧义、失效控件和后续提交均未投递"
+
+
+def verified_tail_done():
+    row2 = {"n": 9, "role": "AXTextField", "title": "颜色", "x": 100, "y": 240, "w": 180, "h": 30, "enabled": True}
+    blank = {k: v for k, v in TEXT.items() if k != "value"}
+    rows = [BUTTON, blank, row2]
+    # 1. All el_type exact_verified=True -> trailing done completes in 1 turn.
+    with Replay(lambda req, i: 'type #8 "杭州"\ntype #9 "蓝色"\ndone "已填写"' if i == 0 else 'done "fallback"') as rp, session(rp) as (ws, _):
+        def cmd(ws, c, i):
+            send(ws, "computer.command.results", results=[{"cmd_id": c["cmd_id"], "ok": True, "observed": {"via": "ax", "exact_verified": True}}])
+            frame(ws, 7 + i, b"STEP")
+        start(ws, "将城市填杭州，颜色填蓝色，不要提交。")
+        info = drain(ws, lambda ws, q: answer_ax(ws, q, "vt1", rows), cmd)
+        assert info["last"]["state"] == "done" and len(rp.calls) == 1 and len(info["cmd"]) == 2, (info["last"], len(rp.calls), len(info["cmd"]))
+    # 2. Missing exact_verified on the only el_type -> must reobserve (2 turns).
+    with Replay(lambda req, i: 'type #8 "杭州"\ndone "已填写"' if i == 0 else 'done "已确认"') as rp, session(rp) as (ws, _):
+        def cmd(ws, c, i):
+            send(ws, "computer.command.results", results=[{"cmd_id": c["cmd_id"], "ok": True, "observed": {"via": "ax"}}])
+            frame(ws, 7 + i, b"STEP")
+        start(ws, "将城市填杭州，不要提交。")
+        info = drain(ws, lambda ws, q: answer_ax(ws, q, "vt2", rows), cmd)
+        assert info["last"]["state"] == "done" and len(rp.calls) == 2 and len(info["cmd"]) == 1, (info["last"], len(rp.calls), len(info["cmd"]))
+    # 3. Partial exact_verified (first true, second false) -> must reobserve (2 turns).
+    with Replay(lambda req, i: 'type #8 "杭州"\ntype #9 "蓝色"\ndone "已填写"' if i == 0 else 'done "已确认"') as rp, session(rp) as (ws, _):
+        def cmd(ws, c, i):
+            ev = i == 1
+            send(ws, "computer.command.results", results=[{"cmd_id": c["cmd_id"], "ok": True, "observed": {"via": "ax", "exact_verified": ev}}])
+            frame(ws, 7 + i, b"STEP")
+        start(ws, "将城市填杭州，颜色填蓝色，不要提交。")
+        info = drain(ws, lambda ws, q: answer_ax(ws, q, "vt3", rows), cmd)
+        assert info["last"]["state"] == "done" and len(rp.calls) == 2 and len(info["cmd"]) == 2, (info["last"], len(rp.calls), len(info["cmd"]))
+    # 4. Non-el_type prefix (press #7) even with exact_verified=True -> must reobserve.
+    with Replay(lambda req, i: 'press #7\ntype #8 "杭州"\ndone "已填写"' if i == 0 else 'done "已确认"') as rp, session(rp) as (ws, _):
+        def cmd(ws, c, i):
+            send(ws, "computer.command.results", results=[{"cmd_id": c["cmd_id"], "ok": True, "observed": {"via": "ax", "exact_verified": True}}])
+            frame(ws, 7 + i, b"STEP")
+        start(ws, "点击按钮并填杭州，不要提交。")
+        info = drain(ws, lambda ws, q: answer_ax(ws, q, "vt4", rows), cmd)
+        assert info["last"]["state"] == "done" and len(rp.calls) >= 2, (info["last"], len(rp.calls))
+    return "全部回读精确一致才接受尾随 done，缺验证/部分验证/非输入前缀均重看"
+
+
+def mapping_before_request():
+    # A newer frame during the accessibility query must not trigger a second
+    # billed turn. Rebuild context only for a change of coordinate space.
+    for moved in (False, True):
+        with Replay(lambda req, i: 'done "checked"') as rp, session(rp) as (ws, _):
+            windows = []
+
+            def ax(ws, q):
+                if q["kind"] == "native_windows":
+                    windows.append(q["frame_seq"])
+                    if len(windows) == 1:
+                        frame(ws, 8, b"FRESH", width=801 if moved else 800)
+                answer_ax(ws, q, "safe" + str(len(windows)))
+
+            start(ws)
+            info = drain(ws, ax)
+            assert len(rp.calls) == 1 and not info["cmd"] and info["last"]["state"] == "done"
+            assert windows == ([7, 8] if moved else [7]), windows
+            text = text_of(rp.calls[0])
+            assert ("801x600" if moved else "800x600") in text
+            if moved:
+                assert "table=safe1" not in text
+    return "只重取已变动的坐标映射，每种情形仅一次请求"
+
+
 def main_ax():
     actions = ["press #7", "focus #8", 'type #8 "ECUtest"', 'done "FINISH"']
     with Replay(lambda req, i: actions[min(i, 3)]) as rp, session(rp) as (ws, _sock):
@@ -1012,6 +1147,9 @@ if __name__ == "__main__":
         "pointer-replies": pointer_replies,
         "replacement": replacement_receipts,
         "planner-ax": main_ax,
+        "quoted-text": quoted_text,
+        "verified-tail-done": verified_tail_done,
+        "mapping-before-request": mapping_before_request,
         "checkbox-target": checkbox_target,
         "checkbox-delay": checkbox_delay,
         "secure": secure,

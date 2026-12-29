@@ -2331,15 +2331,18 @@ public final class ClientSession {
         let permitted = coordinatePermission()
         let sameWindow = targetCheck(cmd, command: command, mapping: mapping)
         if absoluteInput && !permitted() {
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                        observed: ["guard_reason": "geometry"]))
             return
         }
         if absoluteInput, let seq = cmd.frame_seq, frameMapping == nil || seq < mappingEpoch {
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                        observed: ["guard_reason": frameMapping == nil ? "sequence" : "geometry"]))
             return
         }
         if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                        observed: ["guard_reason": "region"]))
             return
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
@@ -2379,7 +2382,8 @@ public final class ClientSession {
             if absoluteInput && !permitted() {
                 DispatchQueue.main.async {
                     guard self.generation == ticket else { return }
-                    self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                    self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                        observed: ["guard_reason": "geometry"]))
                 }
                 return
             }
@@ -2456,7 +2460,8 @@ public final class ClientSession {
     func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID) {
         guard let ref = cmd.element, ref.n == command.element, let entry = tables.lookup(table: ref.table, n: ref.n) else {
             // An unknown or dropped table: the brain replans on a newer one.
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none",
+                                        observed: ["guard_reason": "table"]))
             return
         }
         let scoped = nativeScopes[ref.table]
@@ -2516,6 +2521,10 @@ public final class ClientSession {
                case .press? = CommandParser.parse(cmd.line)?.command {
                 o["route_refused"] = .bool(true)
             }
+            obs = .object(o)
+        }
+        if case .object(var o) = obs, out.exactVerified {
+            o["exact_verified"] = .bool(true)
             obs = .object(o)
         }
         if case .object(var o) = obs, !out.planned.isEmpty, config.mode == .dryRun {

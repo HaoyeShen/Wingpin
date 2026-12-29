@@ -79,6 +79,7 @@ public:
 private:
     // Belongs to the model turn, not to whichever frame arrives while it thinks.
     struct PlannedFrame {
+        planner::TurnMetrics* timing = nullptr;
         uint64_t seq = 0;
         uint64_t geometry_generation = 0;
         int64_t stop_generation = 0;

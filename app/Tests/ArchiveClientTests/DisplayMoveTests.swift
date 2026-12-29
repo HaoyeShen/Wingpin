@@ -49,6 +49,35 @@ import Testing
         return (c, box)
     }
 
+    @Test func firstFrameCropUsesOnlyMaskWindowsAndOnce() throws {
+        var options = CaptureOptions()
+        options.mode = .app
+        options.targetApp = String(getpid())
+        options.cropToTarget = true
+        let c = ScreenCapturer(options: options, clock: SessionClock()) { _ in }
+        let identity = try #require(ProcessIdentity.of(getpid()))
+        c.bound = identity
+        c.targetPID = identity.pid
+        c.display = Self.first
+        c.fullDisplay = Self.first
+        let hits = [ProcessMouse.Hit(number: 100, frame: CGRect(x: -230, y: 50, width: 40, height: 30))]
+        #expect(c.startupCrop(area: Self.first, windows: []) == nil)
+        #expect(c.startupCrop(area: Self.second, windows: hits) == nil)
+        let expected = try #require(CaptureSource.cropRegion(windows: [Self.onFirst], display: Self.first))
+        #expect(c.startupCrop(area: Self.first, windows: hits) == expected)
+        c.display = expected
+        #expect(c.startupCrop(area: expected, windows: hits) == nil)
+        c.display = Self.first
+        c.regionPending = true
+        #expect(c.startupCrop(area: Self.first, windows: hits) == nil)
+        c.regionPending = false
+        c.startupCropAdjusted = true
+        #expect(c.startupCrop(area: Self.first, windows: hits) == nil)
+        c.startupCropAdjusted = false
+        c.seq = 1
+        #expect(c.startupCrop(area: Self.first, windows: hits) == nil)
+    }
+
     /// One complete stream frame; `displayTime` nil like a snapshot.
     func frame(_ c: ScreenCapturer, displayTime: UInt64? = nil) throws {
         c.lastRegionCheck = -10  // the once-a-second check is due
