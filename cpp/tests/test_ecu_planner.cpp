@@ -209,7 +209,7 @@ private:
                           "data: {\"type\":\"message_stop\"}\n\n";
                 } else if (req.find("streamGenerateContent") != std::string::npos) {
                     // Gemini SSE format
-                    sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done \\\"gemini ok\\\"\\n\"}]}}]}\n\n";
+                    sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"click 1 2\\n\"},{\"thought\":\"true\",\"text\":\"press return\\n\"},{\"thought\":false,\"text\":\"done \\\"gemini ok\\\"\\n\"}]}}]}\n\n";
                 } else if (req.find("\"model\":\"route-test\"") != std::string::npos &&
                            req.find("已操作，请根据更新后的画面核对") != std::string::npos) {
                     assert(req.find("drive click 8 9") == std::string::npos);
@@ -639,7 +639,7 @@ void test_planner_sse_backends() {
         [&](const std::string& l) { gem_lines.push_back(l); return true; },
         cancel, nullptr);
     assert(err.empty());
-    assert(!gem_lines.empty() && gem_lines[0] == "done \"gemini ok\"");
+    assert(gem_lines.size() == 1 && gem_lines[0] == "done \"gemini ok\"");
 
     // Never interpret a valid-looking coordinate prefix as a complete action.
     for (const auto* name : {"incomplete-test", "refused-test", "invalid-test"}) {
@@ -863,6 +863,47 @@ void test_compound_macros() {
         run_script("drive", "bad url", false, {"goto_url \"javascript:alert(1)\"", "done \"ok\""}, ok_exec, bad_lines, bad_modes);
         assert(bad_lines.empty());
     }
+    {
+        // Shorthand cannot pick a URL from model output. Every continuation
+        // under the active browser capability keeps its receipt/URL guard.
+        for (bool guarded : {true, false}) {
+            srv.set_script({"goto_user_url", "goto_user_url", "done \"verified\""});
+            ecu::planner::TaskRequest req;
+            req.task_id = 119;
+            req.text = "打开 https://example.com";
+            req.provider_spec = "openai:gpt-test";
+            req.mode = "background";
+            req.max_turns = 4;
+            req.max_seconds = 10;
+            ecu::planner::PlannerHost host;
+            host.observe = [&](std::string&) -> std::optional<ecu::planner::FrameSnapshot> {
+                return ecu::planner::FrameSnapshot{1, 1280, 800, "/9j/4AAQSkZJRg==", "Chrome", true, 0, "background", true, {}, {}, {}, guarded};
+            };
+            std::vector<std::string> lines;
+            host.execute_line = [&](const std::string& line, const std::string& route, const std::string&,
+                                    const ecu::planner::BrowserGuard* check) {
+                assert(route == "background");
+                if (lines.empty()) assert(!check);
+                else {
+                    assert(check && check->url == "https://example.com");
+                    assert(check->kind == (lines.size() == 1 ? ecu::planner::BrowserGuard::Kind::fill :
+                                                            ecu::planner::BrowserGuard::Kind::submit));
+                }
+                lines.push_back(line);
+                return ok_exec(line, route);
+            };
+            std::atomic<bool> cancel{false};
+            ecu::planner::run_task_loop(req, host, cancel);
+            if (!guarded) assert(lines.empty());
+            else {
+#ifdef _WIN32
+                assert((lines == std::vector<std::string>{"press ctrl+l","type \"https://example.com\"","press return"}));
+#else
+                assert((lines == std::vector<std::string>{"press cmd+l","type \"https://example.com\"","press return"}));
+#endif
+            }
+        }
+    }
     // 3b. goto_url stays chained in 1 turn even when intermediate steps omit feedback frames
     {
         srv.set_script({"goto_url \"https://example.com\"", "done \"opened\""});
@@ -998,7 +1039,58 @@ void test_compound_macros() {
     }
 }
 
+static void test_turn_metrics() {
+    using namespace ecu::planner;
+    assert(classify_refusal("stale_target", "window") == Refusal::window_changed);
+    assert(classify_refusal("stale_target", "bounds") == Refusal::bounds);
+    assert(classify_refusal("stale_target", "identity") == Refusal::identity);
+    assert(classify_refusal("stale_target", "sequence") == Refusal::sequence);
+    assert(classify_refusal("stale_frame: 尺寸变化") == Refusal::geometry);
+    assert(classify_refusal("stale_table: unknown") == Refusal::table);
+    assert(classify_refusal("stale_frame: 隐私") == Refusal::privacy);
+    assert(classify_refusal("stale_target", "region") == Refusal::region);
+    TurnMetrics m;
+    const auto now = TurnMetrics::Clock::now();
+    m.start = m.request = now - std::chrono::milliseconds(20);
+    m.previous_batch = now - std::chrono::milliseconds(400);
+    m.previous_result = now - std::chrono::milliseconds(200);
+    m.token("");
+    assert(m.ttft_ms < 0);
+    m.token("DO_NOT_LOG_TOKEN");
+    const auto first = m.ttft_ms;
+    m.token("second");
+    assert(first >= 20 && first == m.ttft_ms);
+    m.record_action(now, 0, false);
+    assert(m.commands == 0 && m.first_ms == -1);
+    m.record_action(now, 0, true);
+    assert(m.batch_gap_ms == 400 && m.decision_ms == 200 && m.dispatch_ms == 20);
+    m.record_action(TurnMetrics::Clock::now(), 0, true);
+    assert(m.commands == 2 && m.attempts == 3 && m.last_ms >= m.first_ms && m.gap_ms >= 0);
+    m.batch_hit = 1;
+    m.input_tokens = 1200;
+    m.cached_tokens = 900;
+    m.output_tokens = 16;
+    m.fail(classify_refusal("stale_target: https://secret.example", "PRIVATE_FIELD"));
+    m.fail(Refusal::blocked);
+    char line[768];
+    const int n = m.format(line, sizeof line, 2);
+    assert(n > 0 && static_cast<size_t>(n) < sizeof line);
+    const std::string_view row(line);
+    assert(row.ends_with("refusal_code=stale_target\n") && row.find("cmds_in_batch=2") != row.npos);
+    assert(row.find("batch_hit=1 input_tokens=1200 cached_tokens=900 output_tokens=16") != row.npos);
+    for (const char* secret : {"DO_NOT_LOG_TOKEN","secret.example","PRIVATE_FIELD"})
+        assert(row.find(secret) == row.npos);
+
+    FrameSnapshot f1, f2;
+    f1.width = 800; f1.height = 600; f1.app_only = true; f1.target_app = "Word";
+    f1.native_table_id = "t1"; f1.native_controls_text = "#1 TextArea";
+    f2 = f1; f2.width = 1280; f2.height = 874;
+    assert(build_system_prompt(800, 600, "background", {}, &f1, false) ==
+           build_system_prompt(1280, 874, "background", {}, &f2, false));
+}
+
 int main() {
+    test_turn_metrics();
 #ifdef _WIN32
     ecu::win::test::Root scratch;
 #endif

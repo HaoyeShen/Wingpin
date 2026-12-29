@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ecu_json.hpp"
+#include "ecu_turn_metrics.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +41,9 @@ struct FrameSnapshot {
     std::string native_window_label;
     std::string native_controls_text;
     bool browser_address_guard = false;
+    // Zero unless a single, on-frame, enabled text field was identified
+    // structurally (never by parsing model text or an AX label).
+    int64_t sole_edit = 0;
 };
 
 // Internal-only preconditions, never accepted from MCP or inferred as new input.
@@ -110,10 +114,14 @@ struct ActionReply {
     State state;
     std::string feedback;
     std::optional<bool> changed = std::nullopt;
+    // Only meaningful on a definite pre-dispatch refusal. This never authorizes a retry.
+    bool target_expired = false;
 };
 
 /// Host callbacks connecting the C++20 planner to a live Hub::Session.
 struct PlannerHost {
+    // Optional task-local counters; only the built-in planner emits a trace.
+    TurnMetrics* timing = nullptr;
     std::function<std::optional<FrameSnapshot>(std::string& err_out)> observe;
     std::function<ActionReply(const std::string& line,
                               const std::string& mode,
@@ -127,6 +135,9 @@ struct PlannerHost {
     std::function<void(FrameSnapshot&)> attach_controls;
     // False if a privacy boundary invalidated the frame during inference.
     std::function<bool()> frame_current;
+    // A newer, complete coordinate mapping arrived during optional context
+    // collection. Never transfer planned coordinates or table IDs to it.
+    std::function<bool()> newer_mapping_ready;
     // A provider retry needs new evidence, never the frame of the failed turn.
     std::function<void(uint64_t seq)> require_new_frame;
     // Read at the refusal boundary so owner changes apply even during a turn.

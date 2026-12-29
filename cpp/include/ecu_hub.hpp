@@ -44,6 +44,16 @@ struct HubConfig {
     bool allows_live() const { return stt.empty(); }
 };
 
+#ifdef _WIN32
+// Time for the remainder of an older capture and one new, fully verified
+// capture. This is only a ceiling on an event wait. No minimum delay is added.
+inline constexpr int slow_capture_budget_ms(int measured) {
+    if (measured < 600 || measured > 5000) return 0;
+    const int two_frames = 2 * measured + 250;
+    return two_frames < 8000 ? two_frames : 8000;
+}
+#endif
+
 struct FrameEntry {
     uint64_t seq = 0;
     double captured = -1;
@@ -82,6 +92,7 @@ public:
 private:
     // Belongs to the model turn, not to whichever frame arrives while it thinks.
     struct PlannedFrame {
+        planner::TurnMetrics* timing = nullptr;
         uint64_t seq = 0;
         uint64_t geometry_generation = 0;
         int64_t stop_generation = 0;
@@ -127,6 +138,8 @@ private:
         bool awaiting_fresh_frame = false;
 #ifdef _WIN32
         uint64_t live_verified_seq = 0;
+        uint64_t capture_cost_seq = 0;
+        int capture_cost_ms = 0;
         int live_density = -1;
         double live_after_action = 0;
 #endif

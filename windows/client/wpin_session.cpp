@@ -796,7 +796,7 @@ struct ClientSession::Impl {
             } else live_last_image = 0;
         }
         if (force || f.changed || display_gate_changed) {
-            if (!send_captured_frame(f)) {
+            if (!send_captured_frame(f, cap_ms)) {
                 if (lease_enabled && f.dib_bgra) capturer.release_capture_resources();
                 return FrameResult::unavailable;
             }
@@ -841,7 +841,7 @@ struct ClientSession::Impl {
         request_frame();
     }
 
-    bool send_captured_frame(const CapturedFrame& f) {
+    bool send_captured_frame(const CapturedFrame& f, double capture_ms = 0) {
         if (f.privacy_held || !f.hold_reason.empty() || f.jpeg.empty()) return false;
         double send_check_ms = 0;
         // Send metadata first so Hub matches dims + changed_rect + display geometry to seq.
@@ -850,6 +850,10 @@ struct ClientSession::Impl {
         meta["width"] = f.width;
         meta["height"] = f.height;
         meta["captured"] = f.captured_s;
+        // A timing hint, never a replacement for the capture timestamp.
+        // Slow UIA providers can spend seconds in mandatory password checks.
+        if (capture_ms >= 600)
+            meta["capture_cost_ms"] = static_cast<int64_t>(std::min(capture_ms, 5000.0));
         // Only the guarded single-window capture path can attest a Live image.
         if (!display) {
             bool check_live = false;
@@ -1716,7 +1720,13 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
                     impl_->prior_capture_finished_s = steady_s(capture_finished);
                     impl_->prior_capture_periodic = !refresh && !retry_due;
                 }
-                next_capture = capture_finished + capture_interval;
+                const auto elapsed = capture_finished - capture_started;
+                // On slow windows (Chrome/Word), avoid immediately re-entering a
+                // 33 ms periodic capture loop that starves media.frame.refresh.
+                const auto backoff = (!display && elapsed > capture_interval)
+                    ? std::min<Clock::duration>(elapsed, std::chrono::milliseconds(250))
+                    : capture_interval;
+                next_capture = capture_finished + backoff;
                 if (capture == Impl::FrameResult::changed) {
                     active_input_retry = false;
                     unchanged_retries = 0;

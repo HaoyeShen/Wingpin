@@ -214,6 +214,32 @@ fs::path app_dir() {
     return path;
 }
 
+// The GUI has no stderr. Keep a bounded log of the fixed-format turn
+// counters in the same private directory as the local endpoint. Never
+// follow reparse points or truncate an unverified object.
+void append_turn_log(std::string_view record) noexcept {
+    try {
+        if (!record.starts_with("ecu-turn ") || record.size() > 768) return;
+        const auto path = app_dir() / L"turns.log";
+        PrivateSecurity security;
+        Handle file(CreateFileW(path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                                FILE_SHARE_READ, &security.sa, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        if (!file || !safe_disk_file(file.h, false)) return;
+        LARGE_INTEGER size{}, zero{};
+        if (!GetFileSizeEx(file.h, &size)) return;
+        if (size.QuadPart > 256 * 1024 - static_cast<LONGLONG>(record.size())) {
+            if (!SetFilePointerEx(file.h, zero, nullptr, FILE_BEGIN) || !SetEndOfFile(file.h)) return;
+        } else if (!SetFilePointerEx(file.h, zero, nullptr, FILE_END)) {
+            return;
+        }
+        DWORD written = 0;
+        (void)WriteFile(file.h, record.data(), static_cast<DWORD>(record.size()), &written, nullptr);
+    } catch (...) {
+        // Losing optional diagnostics must not disrupt a user's task.
+    }
+}
+
 fs::path executable_dir() {
     std::wstring name(32768, L'\0');
     const auto length = GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));

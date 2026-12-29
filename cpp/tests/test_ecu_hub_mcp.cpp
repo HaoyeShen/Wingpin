@@ -133,6 +133,13 @@ void test_control_lines() {
 }  // namespace
 
 int main() {
+#ifdef _WIN32
+    static_assert(ecu::hub::slow_capture_budget_ms(0) == 0);
+    static_assert(ecu::hub::slow_capture_budget_ms(599) == 0);
+    static_assert(ecu::hub::slow_capture_budget_ms(1900) == 4050);
+    static_assert(ecu::hub::slow_capture_budget_ms(5000) == 8000);
+    static_assert(ecu::hub::slow_capture_budget_ms(5001) == 0);
+#endif
     // 1. Test RFC 6455 handshake helper
     const std::string client_key = "dGhlIHNhbXBsZSBub25jZQ==";
     assert(ecu::crypto::ws_accept_key(client_key) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");

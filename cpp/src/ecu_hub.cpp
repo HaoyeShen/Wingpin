@@ -420,6 +420,8 @@ void Hub::Session::update_privacy_locked(const ecu::json::Value& state) {
     meta_changed_rect.clear();
 #ifdef _WIN32
     live_verified_seq = 0;
+    capture_cost_seq = 0;
+    capture_cost_ms = 0;
     live_density = -1;
 #endif
     meta_display.clear();
@@ -1138,6 +1140,12 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
         std::unique_lock<std::mutex> lock(s->state_mu);
         if (!s->frames_held.empty()) return;
 #ifdef _WIN32
+        // Associate a bounded cost only with this exact frame. Never retain
+        // a previous window's slow path for an ordinary, fast capture.
+        const auto* cost = data->get("capture_cost_ms");
+        s->capture_cost_seq = seq;
+        s->capture_cost_ms = cost && cost->is_int() && cost->as_int() >= 600 && cost->as_int() <= 5000
+            ? static_cast<int>(cost->as_int()) : 0;
         const auto* verified = data->get("window_privacy_verified");
         s->live_verified_seq = verified && verified->is_bool() && verified->as_bool() ? seq : 0;
         const auto* sparse = data->get("live_sparse");
@@ -1679,6 +1687,8 @@ void Hub::stop_session(const std::shared_ptr<Session>& s) {
         s->automatic_input = false;
         s->awaiting_fresh_frame = true;
         ++s->hold_generation;
+        s->capture_cost_seq = 0;
+        s->capture_cost_ms = 0;
         s->ring.clear();
         s->meta_dims.clear();
         s->meta_display.clear();
@@ -1981,6 +1991,39 @@ std::optional<int64_t> enclosing_native_window(const json::Value& windows, int64
         candidate = id->as_int();
     }
     return candidate;
+}
+
+// A shorthand for verbatim input must not infer the target from arbitrary
+// page text. Require an unambiguous, numbered, fully visible native field.
+int64_t sole_native_edit(const json::Value& table, int width, int height, size_t limit) {
+    const auto* rows = table.get("elements");
+    const auto* cut = table.get("truncated");
+    if ((cut && (!cut->is_bool() || cut->as_bool())) ||
+        !rows || !rows->is_array() || rows->as_array().size() > limit) return 0;
+    int64_t edit = 0;
+    std::set<int64_t> ids;
+    for (const auto& row : rows->as_array()) {
+        const auto* n = row.get("n");
+        if (!n || !n->is_int() || n->as_int() <= 0 || n->as_int() > INT32_MAX ||
+            !ids.insert(n->as_int()).second) return 0;
+        const auto* role = row.get("role");
+        if (!role || !role->is_string() || role->as_string() == "AXSecureTextField") return 0;
+        if (role->as_string() != "AXTextField" && role->as_string() != "AXTextArea") continue;
+        const auto* enabled = row.get("enabled");
+        if (edit || (enabled && (!enabled->is_bool() || !enabled->as_bool()))) return 0;
+        // Require a blank target whenever the control reports a value.
+        if (const auto* val = row.get("value"); val && !val->is_null()) {
+            if (!val->is_string() || !val->as_string().empty()) return 0;
+        }
+        const auto inside = [&](const char* origin, const char* size, int extent) {
+            auto a = row.get(origin), b = row.get(size);
+            return a && b && a->is_int() && b->is_int() && a->as_int() >= 0 &&
+                   b->as_int() > 0 && b->as_int() <= extent && a->as_int() <= extent - b->as_int();
+        };
+        if (!inside("x", "w", width) || !inside("y", "h", height)) return 0;
+        edit = n->as_int();
+    }
+    return edit;
 }
 
 std::string format_native_controls_for_planner(const json::Value& nt, size_t max_items = 60) {
@@ -2704,6 +2747,12 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
                (!after_seq || f.seq > *after_seq) && f.captured_after(captured_after);
     };
     if (wait_for_frame && !ready() && !s->privacy_blocked_locked()) {
+#ifdef _WIN32
+        const auto started = steady_clock::now();
+        const int slow_ms = plan && after_seq && !s->ring.empty() &&
+            s->ring.back().seq == s->capture_cost_seq && s->ring.back().hold_generation == s->hold_generation
+            ? slow_capture_budget_ms(s->capture_cost_ms) : 0;
+#endif
         const auto pre_refresh_ms = (after_seq || captured_after >= 0) ? milliseconds(15) : milliseconds(80);
         s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + pre_refresh_ms), [&] {
             return ready() || s->privacy_blocked_locked() || stopped();
@@ -2731,6 +2780,18 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
                 }
             }
         }
+#ifdef _WIN32
+        // An idle Word document can exceed the normal refresh budget even
+        // before the first command. Keep the same sequence and capture fence.
+        // Never repeat an input, extend the task deadline or wait through a hold.
+        const auto slow_end = std::min(deadline, started + milliseconds(slow_ms));
+        if (slow_ms && !ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < slow_end) {
+            if (plan->timing) ++plan->timing->slow_waits;
+            s->state_cv.wait_until(lock, slow_end, [&] {
+                return ready() || s->privacy_blocked_locked() || stopped();
+            });
+        }
+#endif
     }
     if (wait_for_frame && prefer_changed && ready() && s->ring.back().changed_rect.empty() &&
         !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
@@ -2872,7 +2933,9 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
         treq.mode = mode_snap;
         treq.max_turns = max_turns;
         treq.max_seconds = max_seconds;
+        ecu::planner::TurnMetrics timing;
         ecu::planner::PlannerHost host;
+        host.timing = &timing;
         host.owner_conversation = local_input && s->owner;
         host.refusal_limit = [s, max_consecutive_refusals] {
             std::lock_guard lock(s->state_mu);
@@ -2886,6 +2949,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             : std::chrono::steady_clock::time_point::max();
         int64_t planned_generation = -1;
         PlannedFrame plan;
+        plan.timing = &timing;
         std::optional<uint64_t> after_seq = reply_frame ? reply_frame : min_first_seq;
         double captured_after = reply_frame ? -1.0 : min_first_captured;
         bool prefer_changed = false;
@@ -2955,6 +3019,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                                     frame.native_table_id = tid;
                                     frame.native_window_label = picked->second;
                                     frame.native_controls_text = formatted;
+                                    frame.sole_edit = sole_native_edit(*nt, frame.width, frame.height, 60);
                                 }
                             }
                         }
@@ -2965,8 +3030,18 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                     frame.native_table_id.clear();
                     frame.native_window_label.clear();
                     frame.native_controls_text.clear();
+                    frame.sole_edit = 0;
                 }
             }
+        };
+        host.newer_mapping_ready = [s, &plan, &planned_generation] {
+            std::lock_guard lock(s->state_mu);
+            if (s->ring.empty() || s->privacy_blocked_locked() || s->hold_generation != planned_generation ||
+                s->stop_generation != plan.stop_generation || s->geometry_pending.load() ||
+                s->geometry_generation.load() == plan.geometry_generation) return false;
+            const auto& f = s->ring.back();
+            return f.seq > plan.seq && f.hold_generation == planned_generation &&
+                   f.width > 0 && f.height > 0 && !f.raw_jpeg.empty();
         };
         host.frame_current = [s, &planned_generation] {
             std::lock_guard lock(s->state_mu);
@@ -2976,6 +3051,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             (const std::string& line, const std::string& route, const std::string& expected_table,
              const planner::BrowserGuard* browser_guard) -> planner::ActionReply {
             using State = planner::ActionReply::State;
+            auto& timing = *plan.timing;
             auto parsed = ecu::commands::parse_line(line);
             const bool needs_table = parsed && std::holds_alternative<ecu::commands::ParsedCommand>(*parsed) &&
                                      std::get<ecu::commands::ParsedCommand>(*parsed).is_element_ref();
@@ -2983,6 +3059,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
             const bool guide_point = guide && needs_table &&
                 std::get<ecu::commands::ParsedCommand>(*parsed).verb == "el_point";
             if (needs_table && expected_table.empty() && !guide_point) {
+                timing.fail(planner::Refusal::table);
                 return {State::refused, "确认没有发送，当前画面未提供可用原生控件表，请改用像素坐标操作。"};
             }
             bool k_open = false;
@@ -3001,11 +3078,21 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 fenced_guard->captured_after = captured_after;
                 browser_guard = &*fenced_guard;
             }
-            const bool screen_scope = [&] {
+            bool screen_scope = false;
+            bool skip_slow_inline_fb = false;
+            {
                 std::lock_guard<std::mutex> lock(s->state_mu);
-                return s->capture_mode == "screen";
-            }();
-            const int feedback_budget_ms = feedback ? (screen_scope ? 300 : 120) : 0;
+                screen_scope = s->capture_mode == "screen";
+                // When a screen-mode privacy scan is already measured >= 600 ms,
+                // a 300 ms inline feedback wait is guaranteed to time out and
+                // emit a redundant refresh right before observe_snapshot waits
+                // cleanly with the exact same after_seq/captured_after fence.
+                skip_slow_inline_fb = screen_scope && !browser_guard &&
+                    !s->ring.empty() && s->ring.back().seq == s->capture_cost_seq &&
+                    s->ring.back().hold_generation == s->hold_generation &&
+                    s->capture_cost_ms >= 600;
+            }
+            const int feedback_budget_ms = (feedback && !skip_slow_inline_fb) ? (screen_scope ? 300 : 120) : 0;
             auto res = dispatch_lines(s, one, std::nullopt, needs_table ? expected_table : "", nullptr, 60,
                                       feedback_budget_ms, 0, browser_guard
                                           ? (browser_guard->kind == planner::BrowserGuard::Kind::fill ? "填写网址" : "按下回车")
@@ -3013,11 +3100,12 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                                       "", false, k_open, true, e_out, token.get(), planned_generation, route,
                                       false, {}, false, false, {}, &plan, browser_guard);
             if (!e_out.empty()) {
+                timing.fail(planner::classify_refusal(e_out));
                 if (e_out.starts_with("stale_frame:")) {
-                    return {State::refused, "确认没有发送，画面映射已变化，请核对最新画面后继续。"};
+                    return {State::refused, "确认没有发送，画面映射已变化，请核对最新画面后继续。", std::nullopt, true};
                 }
                 if (e_out.starts_with("stale_table")) {
-                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时重新观察或暂停，不能猜测坐标。"};
+                    return {State::refused, "确认没有发送，原生控件列表已失效：" + e_out + "。查看最新画面，仅使用新表中可确认的编号。没有新表时重新观察或暂停，不能猜测坐标。", std::nullopt, true};
                 }
                 return {State::interrupted, e_out};
             }
@@ -3031,45 +3119,33 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 return s->capture_mode == "app" || !s->target_app.empty();
             };
             if (automatic && value->get("route_refused") && value->get("route_refused")->as_bool()) {
-                std::cerr << "ecu-hub builtin action route_refused\n" << std::flush;
+                timing.fail(planner::Refusal::route);
                 if (app_only())
                     return {State::refused, "确认没有发送。仅共享一个应用，请使用窗口内的控件或应用内快捷键。"};
                 return {State::refused, "后台不支持此系统快捷键，确认没有发送。优先用窗口内的控件，确需前台时才用 drive。"};
             }
-            auto sanitize_log_reason = [](std::string_view raw) -> std::string {
-                std::string out;
-                out.reserve(std::min<size_t>(raw.size(), 96));
-                for (size_t i = 0; i < raw.size() && out.size() < 96; ++i) {
-                    if (raw.substr(i).starts_with("http://") || raw.substr(i).starts_with("https://")) break;
-                    const unsigned char c = static_cast<unsigned char>(raw[i]);
-                    if (c == '\n' || c == '\r' || c == '"' || c == '\'') break;
-                    if (c >= 0x20 && c < 0x7f) out.push_back(static_cast<char>(c));
-                }
-                while (!out.empty() && out.back() == ' ') out.pop_back();
-                return out.empty() ? std::string("unspecified") : out;
-            };
             if (value->get("safe_refusal") && value->get("safe_refusal")->as_bool()) {
                 const std::string reason = value->get("refusal_reason")
                     ? value->get("refusal_reason")->as_string_or(reply)
                     : reply;
-                const std::string log_code = (value->get("refusal_reason") && value->get("refusal_reason")->is_string())
-                    ? sanitize_log_reason(value->get("refusal_reason")->as_string())
-                    : std::string("unspecified");
-                std::cerr << "ecu-hub builtin action refused safely: " << log_code << "\n" << std::flush;
+                timing.fail(planner::classify_refusal(reason));
+                if (reason.starts_with("stale_table")) {
+                    return {State::refused, "控件表已过期，未发送。请重新核对新表的唯一控件，不能沿用旧编号。", std::nullopt, true};
+                }
                 if (reason == "replacement_unsupported") {
                     return {State::refused, "当前控件不支持直接替换，确认没有写入。先核对焦点和选区，再选择可用的编辑方式。不要追加或提交。"};
                 }
                 if (browser_guard && reason.starts_with("stale_target")) {
-                    return {State::refused, "未能确认地址栏、网址或窗口，已拦截当前操作。"};
+                    return {State::refused, "未能确认地址栏、网址或窗口，已拦截当前操作。", std::nullopt, true};
                 }
                 if (reason.starts_with("stale_target")) {
                     if (reason.find("no visible target window at this point") != std::string::npos) {
                         if (automatic && !app_only()) {
-                            return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请瞄准目标窗口内部重试，或目标在窗口外时改用 drive 前台。"};
+                            return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请瞄准目标窗口内部重试，或目标在窗口外时改用 drive 前台。", std::nullopt, true};
                         }
-                        return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请核对目标窗口位置并瞄准窗口内坐标重试。"};
+                        return {State::refused, "确认没有发送，该坐标不在目标应用的可见窗口内：" + reason + "。已附最新画面，请核对目标窗口位置并瞄准窗口内坐标重试。", std::nullopt, true};
                     }
-                    return {State::refused, "确认没有发送，页面或窗口在思考期间已变化：" + reason + "。已附最新画面，请核对当前位置后继续。"};
+                    return {State::refused, "确认没有发送，页面或窗口在思考期间已变化：" + reason + "。已附最新画面，请核对当前位置后继续。", std::nullopt, true};
                 }
                 if (reason.starts_with("no_target_app") || reason.starts_with("off_target_") ||
                     reason.starts_with("window coordinates unavailable")) {
@@ -3083,11 +3159,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 return {State::refused, "确认没有发送：" + reason + "。请根据最新画面调整操作。"};
             }
             if (!value->get("executed") || !value->get("executed")->as_bool()) {
-                std::string log_code = "unspecified";
-                if (reply.starts_with(line + " (") && reply.ends_with(')')) {
-                    log_code = sanitize_log_reason(std::string_view(reply).substr(line.size() + 2, reply.size() - line.size() - 3));
-                }
-                std::cerr << "ecu-hub builtin action interrupted: " << log_code << "\n" << std::flush;
+                timing.fail(planner::Refusal::interrupted);
                 // The command echo can contain user input. Return an
                 // actionable diagnosis without copying typed text into notes.
                 if (reply.ends_with(" (replacement_unverified)"))
@@ -3634,6 +3706,11 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                     ? obs->get("via")->as_string_or("")
                     : "";
                 auto err = r.get("error") ? r.get("error")->as_string_or("failed") : "failed";
+                if (plan && plan->timing) {
+                    const auto* hint = obs ? obs->get("guard_reason") : nullptr;
+                    if (!hint && obs) hint = obs->get("detail");
+                    plan->timing->fail(planner::classify_refusal(err, hint ? hint->as_string_or("") : ""));
+                }
                 if (!is_safe_refusal(err, via)) {
                     all_safe_refusal = false;
                 } else if (first_refusal_reason.empty()) {
@@ -3881,12 +3958,18 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
             s->describe_input_locked(out);
         }
         bool fresh = false;
+        if (any_ok) {
+            // Record the frame/clock fence even when an intra-batch step skips
+            // waiting for a screenshot so a later turn never reuses an older frame.
+            const auto after_seq_fence = plan && feedback_after < 0 ? std::max(frame_seq, receipt_seq) : frame_seq;
+            if (plan) out["feedback_after_seq"] = static_cast<int64_t>(after_seq_fence);
+            if (feedback_after >= 0 && client_label == "builtin") out["feedback_after"] = feedback_after;
+        }
         if (after_ms > 0 && any_ok) {
+            const auto feedback_start = Clock::now();
             // A missing client-clock fence must not allow the next model turn
             // to reuse the old picture or a transient frame sent before the ACK.
             const auto after_seq = plan && feedback_after < 0 ? std::max(frame_seq, receipt_seq) : frame_seq;
-            if (plan) out["feedback_after_seq"] = static_cast<int64_t>(after_seq);
-            if (feedback_after >= 0 && client_label == "builtin") out["feedback_after"] = feedback_after;
             // A later sequence alone may show a transient mouse-down, or a
             // picture already being encoded when the action was dispatched.
             auto eligible = [&](const FrameEntry& f) {
@@ -3989,6 +4072,7 @@ ecu::json::Value Hub::dispatch_lines(const std::shared_ptr<Session>& s,
                     fresh = true;
                 }
             }
+            if (plan && plan->timing) plan->timing->fb_ms += planner::TurnMetrics::ms(feedback_start);
         }
         out["fresh_frame"] = fresh;
         return make_val(std::move(out));
