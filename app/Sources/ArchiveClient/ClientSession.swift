@@ -1674,7 +1674,7 @@ public final class ClientSession {
         #endif
         case EventType.refreshFrame:
             // Resume only on request, with the original capture filter and masks.
-            guard !stopped, config.captureEnabled, gameMode else { return }
+            guard !stopped, config.captureEnabled else { return }
             capturer?.requestFeedbackFrame(after: clock.now(), fallback: true)
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {

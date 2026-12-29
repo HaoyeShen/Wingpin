@@ -2417,24 +2417,32 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
                (!after_seq || f.seq > *after_seq) && f.captured_after(captured_after);
     };
     if (wait_for_frame && !ready() && !s->privacy_blocked_locked()) {
-        if (after_app_launch) {
-            s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(120)), [&] {
-                return ready() || s->privacy_blocked_locked() || stopped();
-            });
+        const auto pre_refresh_ms = (after_seq || captured_after >= 0) ? milliseconds(20) : milliseconds(80);
+        s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + pre_refresh_ms), [&] {
+            return ready() || s->privacy_blocked_locked() || stopped();
+        });
+        if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
+            lock.unlock();
+            s->send_envelope("media.frame.refresh", ecu::json::Value::object());
+            lock.lock();
+            const auto post_refresh_ms = milliseconds(after_app_launch ? 1800 : 700);
             if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
+                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + post_refresh_ms), [&] {
+                    return ready() || s->privacy_blocked_locked() || stopped();
+                });
+            }
+            if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
+                // One bounded retry covers static ScreenCaptureKit streams or slow app launches.
+                const auto extra_ms = milliseconds(after_app_launch ? 1200 : 500);
                 lock.unlock();
                 s->send_envelope("media.frame.refresh", ecu::json::Value::object());
                 lock.lock();
                 if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < deadline) {
-                    s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(6000)), [&] {
+                    s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + extra_ms), [&] {
                         return ready() || s->privacy_blocked_locked() || stopped();
                     });
                 }
             }
-        } else {
-            s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(1500)), [&] {
-                return ready() || s->privacy_blocked_locked() || stopped();
-            });
         }
     }
     if (!wait_for_frame && !s->privacy_blocked_locked() && !s->ring.empty() &&
@@ -2456,7 +2464,15 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
     const FrameEntry& newest = s->ring.back();
     if (newest.width <= 0 || newest.height <= 0 || newest.raw_jpeg.empty())
         return fail("当前画面或该帧尺寸不完整，已停止以避免使用错误坐标。");
-    if (!ready()) return fail("没有收到操作后的新画面，已停止任务以避免重复操作。");
+    if (!ready()) {
+        std::cerr << "ecu-hub observe timed out: after_app_launch=" << (after_app_launch ? 1 : 0)
+                  << " privacy_blocked=" << (s->privacy_blocked_locked() ? 1 : 0)
+                  << " mode=" << s->capture_mode
+                  << " ring_empty=" << (s->ring.empty() ? 1 : 0)
+                  << " newest_seq=" << (s->ring.empty() ? 0 : s->ring.back().seq)
+                  << " after_seq=" << (after_seq ? *after_seq : 0) << "\n" << std::flush;
+        return fail("没有收到操作后的新画面，已停止任务以避免重复操作。");
+    }
     if (plan) {
         plan->seq = newest.seq;
         plan->geometry_generation = s->geometry_generation.load();
@@ -2680,7 +2696,7 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 browser_guard = &*fenced_guard;
             }
             auto res = dispatch_lines(s, one, std::nullopt, needs_table ? expected_table : "", nullptr, 60,
-                                      feedback ? 320 : 0, 0, browser_guard
+                                      feedback ? 180 : 0, 0, browser_guard
                                           ? (browser_guard->kind == planner::BrowserGuard::Kind::fill ? "填写网址" : "按下回车")
                                           : line, "builtin",
                                       "", false, k_open, true, e_out, token.get(), planned_generation, route,
