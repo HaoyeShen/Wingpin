@@ -163,7 +163,7 @@ struct Request {
         check(until, flag);
         HINTERNET conn = shared_conn;
         if (!conn) {
-            owned_session.value = WinHttpOpen(L"Wingpin/1.3.26", WINHTTP_ACCESS_TYPE_NO_PROXY,
+            owned_session.value = WinHttpOpen(L"Wingpin/1.3.26.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
             require(owned_session.value != nullptr);
             require(WinHttpSetTimeouts(owned_session.value, 10000, 10000, 30000, 90000) != FALSE);
@@ -328,7 +328,7 @@ struct SSESession::Impl {
 
     HINTERNET connect(const win::Url& url) {
         if (!session.value) {
-            session.value = WinHttpOpen(L"Wingpin/1.3.26", WINHTTP_ACCESS_TYPE_NO_PROXY,
+            session.value = WinHttpOpen(L"Wingpin/1.3.26.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
             win::require(session.value != nullptr);
             win::require(WinHttpSetTimeouts(session.value, 10000, 10000, 30000, 90000) != FALSE);

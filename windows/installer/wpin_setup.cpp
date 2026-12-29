@@ -33,7 +33,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr wchar_t kVersion[] = L"1.3.26";
+constexpr wchar_t kVersion[] = L"1.3.26.2";
 constexpr int IDR_ICON = 1;
 constexpr int IDR_PAYLOAD = 101;
 
@@ -377,7 +377,7 @@ LRESULT CALLBACK setup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                           sc(24, dpi), sc(20, dpi), sc(42, dpi), sc(42, dpi), hwnd, nullptr, inst, nullptr);
             SendMessageW(icon_ctl, STM_SETICON, reinterpret_cast<WPARAM>(ico), 0);
 
-            HWND title = CreateWindowW(L"STATIC", T(L"安装 Wingpin 1.3.26", L"Install Wingpin 1.3.26"),
+            HWND title = CreateWindowW(L"STATIC", T(L"安装 Wingpin 1.3.26.2", L"Install Wingpin 1.3.26.2"),
                                        WS_CHILD | WS_VISIBLE, sc(78, dpi), sc(20, dpi), sc(360, dpi), sc(28, dpi),
                                        hwnd, nullptr, inst, nullptr);
             SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(ui.font_title), TRUE);
