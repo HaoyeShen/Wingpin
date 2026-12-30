@@ -88,6 +88,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     let clock: SessionClock
     let onFrame: (CapturedFrame) -> Void
     public var onError: ((String) -> Void)?
+    /// Fired when the underlying SCStream stops or cannot recover on its own
+    /// (sleep/wake, display reconfiguration, persistent interruption, or repeated
+    /// snapshot failures), so the session can recreate the stream with the same
+    /// scope, bindings, and privacy masks.
+    public var onStreamStopped: ((String) -> Void)?
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
     public var onLog: ((String) -> Void)?
@@ -525,8 +530,16 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 else { return }
                 let me = ProcessInfo.processInfo.processIdentifier
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
-                try? await s.updateContentFilter(filter)
-                self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
+                do {
+                    try await s.updateContentFilter(filter)
+                    self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
+                } catch {
+                    self.queue.async { [weak self] in
+                        guard let self, !self.stopped,
+                              self.clock.now() - self.lastCallback >= self.options.heartbeat else { return }
+                        self.markStreamDead("updateContentFilter failed: \(error.localizedDescription)")
+                    }
+                }
             }
         }
     }
@@ -562,6 +575,15 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var holdSince: Double?
     var holdReported: SecureFieldMask.Hold?
     var holdReportAfter = 2.0
+    /// Faster hold report while the Hub is actively waiting for a post-action
+    /// feedback frame, so a 0.5–1.9 s web privacy check pauses cleanly instead
+    /// of tripping Hub's "no new frame" timeout with privacy_blocked=0.
+    var feedbackHoldReportAfter = 0.45
+    /// How long an interrupted stream waits for a `.complete` frame before
+    /// requesting a full stream restart.
+    var interruptedRecoveryDelay = 1.2
+    /// Guard against an SCScreenshotManager completion handler never returning.
+    var snapshotTimeout = 2.0
     public var onHold: ((SecureFieldMask.Hold?, Double) -> Void)?
     // Clear the local preview on the *first* blocked frame. The two-second
     // debounce above applies only to reporting the problem to the Hub.
@@ -597,7 +619,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             let now = clock.now()
             let since = holdSince ?? now
             holdSince = since
-            if now - since >= holdReportAfter, holdReported != why {
+            let waitingForFeedback = pendingFeedbackAfter != nil || (now - lastRefreshRequest) < 2.5
+            let reportThreshold = waitingForFeedback ? min(holdReportAfter, feedbackHoldReportAfter) : holdReportAfter
+            if now - since >= reportThreshold, holdReported != why {
                 holdReported = why
                 onHold?(why, since)
             }
@@ -611,10 +635,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let message = "capture stopped: \(error.localizedDescription)"
         queue.async { [weak self] in
-            self?.interruptStream()
+            self?.markStreamDead(message)
         }
-        onError?("capture stopped: \(error.localizedDescription)")
+        onError?(message)
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -639,8 +664,36 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private var interruptedStream = false
+    private var interruptedEpoch: UInt64 = 0
+    private var _streamDead = false
+    /// True when the full display's size, origin or scale changed since capture started.
+    var displayGeometryChanged: Bool {
+        guard !options.guardsFrames else { return false }
+        let current = Displays.geometry(for: fullDisplay.id)
+        return current != fullDisplay
+    }
+
+    /// True once ScreenCaptureKit stopped the stream or recovery detected a
+    /// permanently wedged/interrupted stream that requires recreating SCStream.
+    public var needsRestart: Bool {
+        stopLock.withLock { _streamDead }
+    }
     static func interrupted(_ status: SCFrameStatus) -> Bool {
         status == .blank || status == .suspended || status == .stopped
+    }
+
+    private func markStreamDead(_ reason: String) {
+        guard !stopped else { return }
+        interruptStream()
+        let first = stopLock.withLock {
+            let was = _streamDead
+            _streamDead = true
+            return !was
+        }
+        if first {
+            onLog?("capture stream requires restart: \(reason)")
+            onStreamStopped?(reason)
+        }
     }
 
     // Only a complete, correctly scoped stream frame may resume capture.
@@ -648,10 +701,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private func interruptStream() {
         if !interruptedStream {
             interruptedStream = true
+            interruptedEpoch &+= 1
+            let epoch = interruptedEpoch
             invalidatePreview()
             filterGeneration &+= 1
             feedbackTicket &+= 1
             feedbackStart = nil
+            pendingFeedbackAfter = nil
+            if interruptedRecoveryDelay > 0 {
+                queue.asyncAfter(deadline: .now() + interruptedRecoveryDelay) { [weak self] in
+                    guard let self, !self.stopped, self.interruptedStream, self.interruptedEpoch == epoch else { return }
+                    self.markStreamDead("capture stream stayed interrupted")
+                }
+            }
         }
         if videoFeed != nil { endVideo(.capture) }
     }
@@ -661,6 +723,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// When the stream last called back (session clock).
     var lastCallback: Double = -1
     var snapshotPending = false
+    private var snapshotGeneration: UInt64 = 0
+    private var consecutiveSnapshotFailures = 0
     var watchdog: DispatchSourceTimer?
     /// The stream's current content filter, for `snapshot`.
     var snapshotFilter: SCContentFilter?
@@ -811,6 +875,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private func endBurst() {
         lastInput = nil
         feedbackStart = nil
+        pendingFeedbackAfter = nil
         feedbackTicket &+= 1
         updateCadence()
     }
@@ -855,13 +920,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         cadenceChange &+= 1
         let change = cadenceChange
         stream.updateConfiguration(configuration(for: display)) { [weak self] error in
-            guard let self, error != nil else { return }
+            guard let self, let error else { return }
             self.queue.async {
                 guard self.cadenceChange == change, !self.stopped else { return }
                 self.activeFPS = previous
                 self.activeVideoSizing = previousVideoSizing
                 if updatingCursor { self.cursorChangePending = true }
-                guard retry else { return }
+                if !retry {
+                    // Two consecutive updateConfiguration failures (e.g. replayd "No active stream"
+                    // after sleep/wake) mean the SCStream is no longer live.
+                    let desc = error.localizedDescription
+                    if self.clock.now() - self.lastCallback >= self.options.heartbeat {
+                        self.markStreamDead("updateConfiguration failed: \(desc)")
+                    }
+                    return
+                }
                 self.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
                     guard let self, self.cadenceChange == change else { return }
                     self.updateCadence(retry: false)
@@ -884,29 +957,54 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         return age >= -0.015 && age < 0.040
     }
 
+    private static let feedbackRetryDelays: [Double] = [1.0 / 60, 0.033, 0.070, 0.140]
+    private var lastRefreshRequest: Double = -.infinity
+    private var pendingFeedbackAfter: Double?
+
     func requestFeedbackFrame(after posted: Double, fallback: Bool = false) {
         guard posted.isFinite else { return }
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
             let now = self.clock.now()
+            if fallback {
+                self.lastRefreshRequest = now
+                // If capture is already interrupted or dead when the Hub explicitly
+                // requests a refresh, trigger immediate stream restart rather than
+                // waiting out the full interruption timer.
+                if self.interruptedStream || self.needsRestart {
+                    self.markStreamDead("refresh requested while stream interrupted")
+                    return
+                }
+                // If frames are actively held by SecureFieldMask when the Hub asks
+                // for a refresh, surface the hold promptly so Hub enters its clean
+                // privacy-wait state instead of timing out with privacy_blocked=0.
+                if let why = self.lastHold, let since = self.holdSince,
+                   now - since >= min(self.holdReportAfter, self.feedbackHoldReportAfter),
+                   self.holdReported != why {
+                    self.holdReported = why
+                    self.onHold?(why, since)
+                }
+            }
             if Self.coversFeedbackRefresh(pending: self.feedbackStart, now: now, fallback: fallback) { return }
             let displayTick = self.gameMode ? 0.009 : 0.020
             let delay = max(0, displayTick - (now - posted))
             self.feedbackTicket &+= 1
             let ticket = self.feedbackTicket
             self.feedbackStart = posted
+            self.pendingFeedbackAfter = max(self.pendingFeedbackAfter ?? -.infinity, posted)
             self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-                self?.ensureFeedback(after: posted, ticket: ticket, attempts: 3)
+                self?.ensureFeedback(after: posted, ticket: ticket, retryIndex: 0)
             }
         }
     }
 
-    private func ensureFeedback(after posted: Double, ticket: UInt, attempts: Int) {
+    private func ensureFeedback(after posted: Double, ticket: UInt, retryIndex: Int) {
         guard !stopped, ticket == feedbackTicket, lastCaptureTime <= posted else { return }
         takeSnapshot(after: posted)
-        guard attempts > 1 else { return }
-        queue.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self] in
-            self?.ensureFeedback(after: posted, ticket: ticket, attempts: attempts - 1)
+        guard retryIndex < Self.feedbackRetryDelays.count else { return }
+        let wait = Self.feedbackRetryDelays[retryIndex]
+        queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+            self?.ensureFeedback(after: posted, ticket: ticket, retryIndex: retryIndex + 1)
         }
     }
 
@@ -919,12 +1017,35 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let requestedArea = display
         let asked = clock.now()
         snapshotPending = true
+        snapshotGeneration &+= 1
+        let snapGen = snapshotGeneration
         let generation = filterGeneration
         let requestedFeed = videoFeed
+        if snapshotTimeout > 0 {
+            queue.asyncAfter(deadline: .now() + snapshotTimeout) { [weak self] in
+                guard let self, !self.stopped, self.snapshotPending, self.snapshotGeneration == snapGen else { return }
+                self.snapshotPending = false
+                self.consecutiveSnapshotFailures += 1
+                self.onLog?("capture snapshot timed out (\(self.consecutiveSnapshotFailures))")
+                if self.consecutiveSnapshotFailures >= 2 && self.clock.now() - self.lastCallback >= self.options.heartbeat {
+                    self.markStreamDead("snapshot timed out repeatedly")
+                }
+            }
+        }
         snapshot(configuration(for: display)) { [weak self] pb in
             guard let self else { return }
             self.queue.async {
+                guard self.snapshotGeneration == snapGen else { return }
                 self.snapshotPending = false
+                if pb == nil {
+                    self.consecutiveSnapshotFailures += 1
+                    if self.consecutiveSnapshotFailures >= 3 &&
+                       self.clock.now() - self.lastCallback >= self.options.heartbeat {
+                        self.markStreamDead("snapshot failed repeatedly on silent stream")
+                    }
+                    return
+                }
+                self.consecutiveSnapshotFailures = 0
                 // A stream callback since speaks for the screen itself; a
                 // filter change since (display move) makes the picture stale.
                 guard let pb, self.inputRevision == revision, !self.interruptedStream,
@@ -937,6 +1058,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                           self.videoCapturedAt < asked else { return }
                 } else if self.lastCallback >= asked { return }
                 self.process(pb, status: nil, displayTime: nil, captured: asked, force: posted != nil)
+                // If an earlier non-feedback snapshot finished while a newer post-action
+                // feedback fence is still unsatisfied, schedule the fresh capture once
+                // the clock has passed `needed` (never capture before `needed`).
+                if let needed = self.pendingFeedbackAfter, self.lastCaptureTime <= needed,
+                   !self.stopped, !self.interruptedStream, !self.regionPending, !self.snapshotPending,
+                   posted == nil {
+                    let wait = max(0, needed - self.clock.now() + 0.002)
+                    if wait > 0 {
+                        self.queue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                            self?.takeSnapshot(after: needed)
+                        }
+                    } else {
+                        self.takeSnapshot(after: needed)
+                    }
+                }
             }
         }
     }
@@ -964,6 +1100,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         interruptedStream = false
+        interruptedEpoch &+= 1
+        consecutiveSnapshotFailures = 0
         framesSeen += 1
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
         let now = clock.now()
@@ -1162,6 +1300,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // the identical cutoff here, or a future VSync timestamp can suppress
         // the only snapshot the receiver would consider fresh.
         lastCaptureTime = captured.map { min($0, ts) } ?? -1
+        if let needed = pendingFeedbackAfter, lastCaptureTime > needed {
+            pendingFeedbackAfter = nil
+        }
         framesSent += 1
         previewDelivered = true
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,

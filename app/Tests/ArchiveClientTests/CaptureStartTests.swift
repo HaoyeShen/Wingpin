@@ -59,4 +59,45 @@ import ArchiveCore
         session.captureStartFailed(current, error: failure, permitted: true)
         #expect(session.capturing && errors.isEmpty)
     }
+
+    @Test func streamStopSetsCaptureHoldRestartsAndClearsOnFreshFrame() async throws {
+        var config = SessionConfig()
+        config.captureMode = .screen
+        config.captureEnabled = true
+        config.inputTap = false
+        let session = ClientSession(config: config)
+        defer { session.close() }
+        var sent: [Envelope] = []
+        session.connection.sentTap = { sent.append($0) }
+        var restarts = 0
+        session.startCaptureHook = {
+            restarts += 1
+            session.capturer = ScreenCapturer(options: session.configCapture(), clock: session.clock) { _ in }
+            session.capturing = true
+        }
+        let first = ScreenCapturer(options: session.configCapture(), clock: session.clock) { _ in }
+        session.capturer = first
+        session.capturing = true
+        session.lastFrameSeq = 6036
+
+        session.handleCaptureStopped(first, reason: "test_sleep_stop")
+        #expect(!session.capturing && first.stopped)
+        #expect(session.captureHold?.why == "capture_restarting")
+        #expect(session.captureBlocked)
+        let holdMsg = sent.last { $0.type == EventType.clientState }
+        guard case .object(let holdObj) = holdMsg?.data else {
+            Issue.record("expected client.state with capture_restarting")
+            return
+        }
+        #expect(holdObj["frames_held"] == .string("capture_restarting"))
+
+        try await Task.sleep(nanoseconds: 350_000_000)
+        #expect(restarts == 1 && session.capturing)
+
+        // Refresh while stopped/dead triggers immediate restart without waiting for the timer.
+        session.capturer?.stop()
+        session.capturing = false
+        session.handle(Envelope(type: EventType.refreshFrame, session: nil, ts: session.clock.now(), data: .object([:])))
+        #expect(restarts == 2 && session.capturing)
+    }
 }

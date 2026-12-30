@@ -265,7 +265,7 @@ public final class ClientSession {
 
     private func presentReceipts(_ results: [(Command, ExecOutcome)], batch: Bool = false) {
         guard config.flyToTargets, let model = overlay?.model, model.visible,
-              !stopped, !takeoverPending, framesHeld == nil else { return }
+              !stopped, !takeoverPending, !captureBlocked else { return }
         var points: [CGPoint] = []
         for (command, out) in results {
             guard out.ok, let point = out.cursor, point.x.isFinite, point.y.isFinite else {
@@ -354,7 +354,7 @@ public final class ClientSession {
     }
 
     private func endExecution(paused: Bool) {
-        let freeze = paused && config.flyToTargets && framesHeld == nil
+        let freeze = paused && config.flyToTargets && !captureBlocked
         pausedTask = freeze ? (currentTask ?? pausedTask) : nil
         guardedAddressTask = nil
         executions.removeAll()
@@ -444,7 +444,7 @@ public final class ClientSession {
         guard !stopped, !takeoverPending else { return false }
         if command.mode == InputMode.dryRun.rawValue { return true }
         if automaticInputEnabled {
-            guard config.canOfferAutomaticInput, framesHeld == nil,
+            guard config.canOfferAutomaticInput, !captureBlocked,
                   let raw = command.mode, let route = InputMode(rawValue: raw),
                   route == .background || (route == .drive && takeoverAvailable()) else { return false }
             if executor.mode != route && !executor.held.isEmpty { return false }
@@ -459,7 +459,7 @@ public final class ClientSession {
         guard !stopped, !takeoverPending else { return nil }
         if command.mode == InputMode.dryRun.rawValue { return simulation }
         if automaticInputEnabled {
-            guard config.canOfferAutomaticInput, framesHeld == nil,
+            guard config.canOfferAutomaticInput, !captureBlocked,
                   let raw = command.mode, let route = InputMode(rawValue: raw),
                   route == .background || (route == .drive && takeoverAvailable()) else { return nil }
             if executor.mode != route {
@@ -727,6 +727,8 @@ public final class ClientSession {
         connection.onClose = nil
         appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
+        systemObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        systemObservers.removeAll()
         capturing = true  // no more retries
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
@@ -843,6 +845,12 @@ public final class ClientSession {
                 self.heldFrames(why, since: since)
             }
         }
+        c.onStreamStopped = { [weak self, weak c] why in
+            DispatchQueue.main.async {
+                guard let self, let c, self.capturer === c else { return }
+                self.handleCaptureStopped(c, reason: why)
+            }
+        }
         c.onError = { [weak self, weak c] e in
             DispatchQueue.main.async {
                 guard let c, self?.capturer === c else { return }
@@ -851,6 +859,7 @@ public final class ClientSession {
                 if e.contains("target app exited") {
                     self?.capturing = false
                     self?.overlay?.controlNotice.stop()
+                    self?.setCaptureHold("capture_interrupted", since: self?.clock.now() ?? 0)
                 }
                 if e == ScreenCapturer.needsAccessibility {
                     self?.overlay?.model.showError("请先开启辅助功能权限以共享屏幕")
@@ -868,7 +877,72 @@ public final class ClientSession {
                 }
             }
         }
-        watchTargetApp()
+        watchCaptureRecovery()
+    }
+
+    /// Replaceable in tests so stream recovery can be verified without real ScreenCaptureKit.
+    var startCaptureHook: (() -> Void)?
+    private var captureRestartScheduled = false
+
+    func handleCaptureStopped(_ source: ScreenCapturer, reason: String) {
+        guard capturer === source, !closed else { return }
+        events.log("capture stream stopped (\(reason)); scheduling restart")
+        source.stop()
+        capturing = false
+        revokeFrameInput()
+        stopRealtimeVideo()
+        events.previewInvalidated()
+        setCaptureHold("capture_restarting", since: clock.now())
+        ensureCaptureRetryTimer()
+        scheduleCaptureRestart(delay: 0.25, reason: reason)
+    }
+
+    func restartCaptureNow(reason: String) {
+        guard !closed, !stopped, config.captureEnabled, !config.blankFrames,
+              connection.isOpen || startCaptureHook != nil else { return }
+        if let current = capturer, !current.stopped { current.stop() }
+        capturing = false
+        revokeFrameInput()
+        stopRealtimeVideo()
+        events.previewInvalidated()
+        if captureHold == nil { setCaptureHold("capture_restarting", since: clock.now()) }
+        ensureCaptureRetryTimer()
+        scheduleCaptureRestart(delay: 0, reason: reason)
+    }
+
+    private func scheduleCaptureRestart(delay: Double, reason: String) {
+        guard !closed, !stopped, config.captureEnabled, !config.blankFrames,
+              !captureRestartScheduled else { return }
+        captureRestartScheduled = true
+        let run: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.captureRestartScheduled = false
+            guard !self.closed, !self.stopped, !self.capturing,
+                  self.connection.isOpen || self.startCaptureHook != nil,
+                  !ScreenCapturer.startupContentPending else { return }
+            self.capturer?.stop()
+            self.events.log("capture: restarting (\(reason))")
+            if let hook = self.startCaptureHook {
+                hook()
+            } else {
+                self.startCapture()
+            }
+        }
+        if delay <= 0 {
+            run()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: run)
+        }
+    }
+
+    private func ensureCaptureRetryTimer() {
+        guard captureRetryTimer == nil, !closed else { return }
+        captureRetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self, !self.closed, !self.stopped, !self.capturing,
+                  self.connection.isOpen || self.startCaptureHook != nil,
+                  !ScreenCapturer.startupContentPending else { return }
+            self.scheduleCaptureRestart(delay: 0, reason: "retry_timer")
+        }
     }
 
     private var lastCaptureFailure: String?
@@ -899,39 +973,76 @@ public final class ClientSession {
         events.error(ErrorEvent(code: "capture_start", message: message))
     }
 
-    /// False when target-app capture refused (app not on screen yet) or the
-    /// bound process exited.
+    /// False when target-app capture refused (app not on screen yet), the bound
+    /// process exited, or ScreenCaptureKit stopped the stream.
     var capturing = false
     var appObservers: [NSObjectProtocol] = []
+    var systemObservers: [NSObjectProtocol] = []
     private var captureRetryTimer: Timer?
 
-    /// Private mode: when the target app launches, activates, or opens a window
-    /// after the session started, try capture again. Each start() binds to the
-    /// exact process instance (pid + start time) from scratch.
-    func watchTargetApp() {
-        guard config.isPrivate else { return }
-        let attemptRetry: () -> Void = { [weak self] in
-            guard let self, self.connection.isOpen, !self.capturing, !self.stopped,
-                  !ScreenCapturer.startupContentPending else { return }
-            self.capturer?.stop()
-            self.events.log("capture: retrying target app")
-            self.startCapture()
-        }
+    /// Observe sleep/wake, display reconfiguration, and (in Private mode)
+    /// target app lifecycle so a stopped or wedged SCStream always recovers
+    /// cleanly with the same capture mode, bindings, and privacy masks.
+    func watchCaptureRecovery() {
+        guard config.captureEnabled, !config.blankFrames else { return }
+        let ws = NSWorkspace.shared.notificationCenter
         if appObservers.isEmpty {
-            let ws = NSWorkspace.shared.notificationCenter
-            let retry: (Notification) -> Void = { _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { attemptRetry() }
+            let onWake: (Notification) -> Void = { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self, !self.closed, !self.stopped, self.connection.isOpen else { return }
+                    if !self.capturing || self.capturer == nil || self.capturer?.stopped == true || self.capturer?.needsRestart == true {
+                        self.restartCaptureNow(reason: "system_wake")
+                        return
+                    }
+                    guard let current = self.capturer else { return }
+                    let seqBefore = self.lastFrameSeq
+                    current.requestFeedbackFrame(after: self.clock.now(), fallback: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self, weak current] in
+                        guard let self, let current, self.capturer === current, !self.closed, !self.stopped,
+                              self.connection.isOpen, self.framesHeld == nil, self.lastFrameSeq == seqBefore else { return }
+                        self.handleCaptureStopped(current, reason: "wake_stream_stalled")
+                    }
+                }
             }
             appObservers = [
-                ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: retry),
-                ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main, using: retry),
-                ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: retry),
+                ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: onWake),
+                ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main, using: onWake),
+                ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main, using: onWake),
+            ]
+            if config.isPrivate {
+                let retryPrivate: (Notification) -> Void = { [weak self] _ in
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                        guard let self, !self.closed, !self.stopped, !self.capturing, self.connection.isOpen,
+                              !ScreenCapturer.startupContentPending else { return }
+                        self.scheduleCaptureRestart(delay: 0, reason: "target_app_event")
+                    }
+                }
+                appObservers.append(contentsOf: [
+                    ws.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main, using: retryPrivate),
+                    ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main, using: retryPrivate),
+                    ws.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main, using: retryPrivate),
+                ])
+            }
+        }
+        if systemObservers.isEmpty {
+            let onScreenChange: (Notification) -> Void = { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    guard let self, !self.closed, !self.stopped, self.connection.isOpen else { return }
+                    if !self.capturing || self.capturer?.needsRestart == true {
+                        self.restartCaptureNow(reason: "display_change")
+                    } else if let current = self.capturer, current.displayGeometryChanged {
+                        self.handleCaptureStopped(current, reason: "display_geometry_changed")
+                    }
+                }
+            }
+            systemObservers = [
+                NotificationCenter.default.addObserver(
+                    forName: NSApplication.didChangeScreenParametersNotification,
+                    object: nil, queue: .main, using: onScreenChange),
             ]
         }
-        if captureRetryTimer == nil {
-            captureRetryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
-                attemptRetry()
-            }
+        if config.isPrivate {
+            ensureCaptureRetryTimer()
         }
     }
 
@@ -967,6 +1078,10 @@ public final class ClientSession {
         replyTaskID = nil
         cancelSpeech()
         resumeInput()
+        if config.captureEnabled && !config.blankFrames &&
+           (!capturing || capturer == nil || capturer?.stopped == true || capturer?.needsRestart == true) {
+            restartCaptureNow(reason: "task_start")
+        }
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, provider: provider))
     }
 
@@ -976,7 +1091,7 @@ public final class ClientSession {
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.isEmpty, replyTaskID == id, brainVerified, expectedBrainProof != nil,
               !closed, !stopped, !takeoverPending, !isExecuting, !busy, !insertPending,
-              connection.isOpen, sessionID != nil, framesHeld == nil, live == nil,
+              connection.isOpen, sessionID != nil, !captureBlocked, live == nil,
               overlay?.model.confirm == nil else { return false }
         replyTaskID = nil
         send(EventType.inputTextAppend, InputTextAppend(text: line, replyTo: id))
@@ -1155,7 +1270,7 @@ public final class ClientSession {
         let ticket = nativeQueryGeneration
         let guarded = config.captureEnabled && !config.blankFrames
         let isPrivate = config.isPrivate
-        guard !stopped, !takeoverPending, framesHeld == nil,
+        guard !stopped, !takeoverPending, !captureBlocked,
               !guarded || (permitted() && mapping != nil),
               !isPrivate || bound != nil else {
             send(EventType.axResult, AXResult(queryID: q.query_id, app: nil, elements: []))
@@ -1168,7 +1283,7 @@ public final class ClientSession {
             let wins = AXSearch.windowRects(of: app, mapping: mapping)
             DispatchQueue.main.async {
                 guard let self else { return }
-                guard self.nativeQueryGeneration == ticket, !self.stopped, !self.takeoverPending, self.framesHeld == nil,
+                guard self.nativeQueryGeneration == ticket, !self.stopped, !self.takeoverPending, !self.captureBlocked,
                       !guarded || permitted(), !isPrivate || self.capturer?.bound == bound else {
                     self.send(EventType.axResult, AXResult(queryID: q.query_id, app: nil, elements: []))
                     return
@@ -1189,7 +1304,7 @@ public final class ClientSession {
         }
         guard !stopped else { return error("stopped") }
         guard config.captureEnabled, let mapping = latest, lastFrameSeq > 0 else { return error("capture_unavailable") }
-        guard framesHeld == nil else { return error("capture_held") }
+        guard !captureBlocked else { return error("capture_held") }
         let seq = q.frame_seq ?? lastFrameSeq
         guard frames[seq] == mapping else { return error("stale_frame") }
         let bound = config.isPrivate ? capturer?.bound : nil
@@ -1245,7 +1360,7 @@ public final class ClientSession {
                 guard self.connection.isOpen else { return }
                 guard !self.stopped else { return error("stopped") }
                 guard self.nativeQueryGeneration == ticket else { return error("stale_frame") }
-                guard self.nativePrivacyEpoch == privacy, self.framesHeld == nil else { return error("capture_held") }
+                guard self.nativePrivacyEpoch == privacy, !self.captureBlocked else { return error("capture_held") }
                 guard permitted() else { return error("stale_frame") }
                 guard self.latest == mapping, self.frames[seq] == mapping,
                       self.frames[self.lastFrameSeq] == mapping else { return error("stale_frame") }
@@ -1311,7 +1426,7 @@ public final class ClientSession {
     /// a refresh. Synthetic no-capture sessions are ineligible.
     public var permitsPreview: Bool {
         config.captureEnabled && !config.blankFrames && !closed && !stopped && !takeoverPending &&
-            framesHeld == nil && connection.isOpen && mayTalk && capturing &&
+            !captureBlocked && connection.isOpen && mayTalk && capturing &&
             capturer?.stopped == false
     }
 
@@ -1321,9 +1436,14 @@ public final class ClientSession {
         captureRetryTimer?.invalidate()
         captureRetryTimer = nil
         lastFrameSeq = max(lastFrameSeq, f.seq)
-        // A frame goes out: whatever held frames before (even a capture that
-        // was restarted while holding) is over.
-        if framesHeld != nil { heldFrames(nil, since: 0) }
+        // A frame goes out: whatever held frames before (privacy hold or a
+        // stream restart) is over.
+        if framesHeld != nil {
+            captureHold = nil
+            heldFrames(nil, since: 0)
+        } else if captureHold != nil {
+            setCaptureHold(nil, since: 0)
+        }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         send(EventType.mediaFrameMeta, f.meta)
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
@@ -1376,7 +1496,7 @@ public final class ClientSession {
     // A hold, a source switch or a move back to identical geometry still
     // invalidates a pending action. Never read main-owned state off main.
     func coordinatePermission() -> () -> Bool {
-        guard framesHeld == nil else { return { false } }
+        guard !captureBlocked else { return { false } }
         return inputPermission(revision: mappedRevision,
                                allowSynthetic: config.mode == .dryRun || !config.captureEnabled || config.blankFrames)
     }
@@ -1430,7 +1550,7 @@ public final class ClientSession {
     }
 
     func elementTableRequestIsCurrent(_ request: ElementTableRequest) -> Bool {
-        guard !stopped, !takeoverPending, framesHeld == nil, let source = request.source, capturer === source,
+        guard !stopped, !takeoverPending, !captureBlocked, let source = request.source, capturer === source,
               !source.stopped, mappedRevision == nil || source.inputRevision == mappedRevision,
               nativePrivacyEpoch == request.privacy, source.bound == request.bound,
               mappingLock.withLock({ mappingSince == request.mappingSince }), latest == request.mapping,
@@ -1540,6 +1660,11 @@ public final class ClientSession {
     /// Frames held for a while (SecureFieldMask): the brain pauses until they
     /// flow again, and the user sees why.
     var framesHeld: (why: SecureFieldMask.Hold, since: Double)?
+    /// Non-privacy capture pause while SCStream is restarting after sleep/wake
+    /// or interruption, so the Hub clears stale frames and waits cleanly instead
+    /// of planning on a frozen frame or misreporting a password hold.
+    var captureHold: (why: String, since: Double)?
+    var captureBlocked: Bool { framesHeld != nil || captureHold != nil }
     /// Changes on both entering and leaving a privacy hold, so work queued
     /// before the hold cannot publish or act after it has been lifted.
     private var nativePrivacyEpoch: UInt64 {
@@ -1569,6 +1694,28 @@ public final class ClientSession {
         invalidateElementTables()
         revokeAddress()
         forgetTargets()
+    }
+
+    func setCaptureHold(_ why: String?, since: Double) {
+        if why != nil { mappedRevision = nil }
+        revokeAddress()
+        invalidateElementTables()
+        nativePrivacyEpoch &+= 1
+        focusRevision &+= 1
+        lastFocus = nil
+        lastFocusAfter = nil
+        captureHold = why.map { ($0, since) }
+        if why != nil {
+            replyTaskID = nil
+            events.previewInvalidated()
+            pausedTask = nil
+            forgetTargets()
+            stopRealtimeVideo()
+        } else {
+            events.log("capture stream resumed")
+        }
+        lastState = nil
+        publishState(force: true)
     }
 
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
@@ -1620,7 +1767,7 @@ public final class ClientSession {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.readingFocus = false
-                    guard self.focusRevision == revision, self.framesHeld == nil, !self.stopped else { return }
+                    guard self.focusRevision == revision, !self.captureBlocked, !self.stopped else { return }
                     self.lastFocus = f
                     self.lastFocusAfter = after
                 }
@@ -1637,8 +1784,8 @@ public final class ClientSession {
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),
             frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil))
-        s.frames_held = framesHeld?.why.rawValue
-        s.frames_held_since = framesHeld?.since
+        s.frames_held = framesHeld?.why.rawValue ?? captureHold?.why
+        s.frames_held_since = framesHeld?.since ?? captureHold?.since
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
@@ -1675,7 +1822,11 @@ public final class ClientSession {
         case EventType.refreshFrame:
             // Resume only on request, with the original capture filter and masks.
             guard !stopped, config.captureEnabled else { return }
-            capturer?.requestFeedbackFrame(after: clock.now(), fallback: true)
+            if !capturing || capturer == nil || capturer?.stopped == true || capturer?.needsRestart == true {
+                restartCaptureNow(reason: "refresh_request")
+            } else {
+                capturer?.requestFeedbackFrame(after: clock.now(), fallback: true)
+            }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
                 // The first response can take seconds. A confirmation
@@ -1813,7 +1964,7 @@ public final class ClientSession {
                 // stop cannot create an interactive model question.
                 let canReply = executions.contains(owner) && !stopped && !takeoverPending &&
                     brainVerified && expectedBrainProof != nil && sessionID != nil &&
-                    framesHeld == nil && overlay?.model.confirm == nil &&
+                    !captureBlocked && overlay?.model.confirm == nil &&
                     ((t.state == "stopped" && t.reply_kind == .question) ||
                      (t.state == "done" && t.reply_kind == .answer))
                 if t.state == "active" {
@@ -2211,7 +2362,7 @@ public final class ClientSession {
         guard let request = BrowserAddressGuard.Request(cmd),
               brainVerified, expectedBrainProof != nil, sessionID != nil, !stopped, !takeoverPending,
               executions.count == 1, case .task(let task)? = currentTask, commandOwners[cmd.cmd_id] == .task(task),
-              !insertPending, framesHeld == nil, capturing, takeoverAvailable(), !realtimeControlEnabled,
+              !insertPending, !captureBlocked, capturing, takeoverAvailable(), !realtimeControlEnabled,
               let process = addressOffer, capturer?.bound == process, capturer?.stopped == false,
               let mapping = frames[request.seq], mapping == latest, request.seq >= mappingLock.withLock({ mappingSince }),
               executor.mode == .background, executor.held.isEmpty, backend(for: cmd) === executor else {
@@ -2270,7 +2421,7 @@ public final class ClientSession {
         let video = cmd.video_epoch == nil ? nil : realtimeVideo
         if let epoch = cmd.video_epoch {
             guard video?.epoch == epoch, video?.isActive == true, video?.feed.active == true,
-                  realtimeControlReady, takeoverAvailable(), framesHeld == nil, cmd.mode == "background" else {
+                  realtimeControlReady, takeoverAvailable(), !captureBlocked, cmd.mode == "background" else {
                 finish(cmd, ExecOutcome(ok: false, error: "video_revoked", via: "none"))
                 return
             }
@@ -2466,7 +2617,7 @@ public final class ClientSession {
         }
         let scoped = nativeScopes[ref.table]
         let permitted = elementPermission()
-        if framesHeld != nil || !permitted() || scoped.map({ $0.privacy != nativePrivacyEpoch }) == true {
+        if captureBlocked || !permitted() || scoped.map({ $0.privacy != nativePrivacyEpoch }) == true {
             finish(cmd, ExecOutcome(ok:false,error:"stale_target: capture changed",via:"none"))
             return
         }
@@ -2604,7 +2755,7 @@ public final class ClientSession {
     }
 
     private func takeConcurrentPressBatch() -> [ScopedElementTarget]? {
-        guard framesHeld == nil, queue.count >= 2 else { return nil }
+        guard !captureBlocked, queue.count >= 2 else { return nil }
         guard canRoute(queue[0]) else { return nil }
         let firstMode = queue[0].mode
         guard firstMode != InputMode.guide.rawValue else { return nil }
@@ -2619,7 +2770,7 @@ public final class ClientSession {
                   let entry = tables.lookup(table: ref.table, n: ref.n),
                   !entry.ref.isText, !entry.ref.isSecure, entry.ref.actions.contains(kAXPressAction) else { break }
             let scoped = nativeScopes[ref.table]
-            if let scoped, (scoped.privacy != nativePrivacyEpoch || framesHeld != nil) { break }
+            if let scoped, (scoped.privacy != nativePrivacyEpoch || captureBlocked) { break }
             // Distinct tables can point to the very same checkbox. Serialize
             // repeats so the second command rechecks the new selection.
             guard seen.insert(table: ref.table, n: ref.n, node: entry.ref) else { break }
@@ -2973,7 +3124,7 @@ extension ClientSession {
               BrainLaunch.localEndpoint(config.brainURL.absoluteString) != nil, config.isPrivate,
               config.captureEnabled, config.mode == .background, !config.automaticInput,
               config.capture.targetApp == nil || config.capture.targetApp == config.targetApp,
-              !stopped, !takeoverPending, framesHeld == nil, capturer != nil else { return false }
+              !stopped, !takeoverPending, !captureBlocked, capturer != nil else { return false }
         if allowControl {
             guard takeoverAvailable(), overlay != nil, config.autoConfirm != true else { return false }
         }
@@ -3016,7 +3167,7 @@ extension ClientSession {
     }
 
     private func attachRealtimeVideoIfReady() {
-        guard let video = realtimeVideo, !stopped, !takeoverPending, framesHeld == nil,
+        guard let video = realtimeVideo, !stopped, !takeoverPending, !captureBlocked,
               let capturer else { return }
         if !realtimeStarting {
             guard lastFrameSeq > 0 || mayWarmLocalTransport(video) else { return }
@@ -3066,7 +3217,7 @@ extension ClientSession {
     /// Only a live, authorized session can refresh a stale mapping or age.
     func realtimeAdmission(_ reference: RealtimeVideoSession.Reference, authorized: Bool,
                            now: Double, maxAge: Double) -> RealtimeAdmission {
-        guard authorized, !closed, !stopped, !takeoverPending, framesHeld == nil else {
+        guard authorized, !closed, !stopped, !takeoverPending, !captureBlocked else {
             return .interrupted
         }
         let actionSeq = reference.jpegSequence ?? lastFrameSeq

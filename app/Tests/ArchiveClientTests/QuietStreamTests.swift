@@ -260,4 +260,108 @@ extension QuietStreamTests {
             #expect(box.frames.count == 1)
         }
     }
+
+    @Test func interruptedStreamRequestsRestartAfterDelayUnlessCompleteFrameArrives() throws {
+        let (c, _) = try capturer(quiet: 2)
+        defer { c.stop() }
+        c.interruptedRecoveryDelay = 0.05
+        let stopped = DispatchSemaphore(value: 0)
+        var reasons: [String] = []
+        c.onStreamStopped = { reasons.append($0); stopped.signal() }
+        let pb = try SecureFieldMaskTests.white()
+        c.queue.sync { c.process(pb, status: .stopped, displayTime: nil, captured: 0.02, force: true) }
+        #expect(stopped.wait(timeout: .now() + 1) == .success)
+        #expect(c.needsRestart && reasons.count == 1)
+
+        // When a complete frame arrives before the delay expires, no restart is requested.
+        let (recovered, _) = try capturer(quiet: 2)
+        defer { recovered.stop() }
+        recovered.interruptedRecoveryDelay = 0.08
+        var unexpectedRestart = 0
+        recovered.onStreamStopped = { _ in unexpectedRestart += 1 }
+        recovered.queue.sync {
+            recovered.process(pb, status: .suspended, displayTime: nil, captured: 0.02, force: true)
+            recovered.process(pb, status: .complete, displayTime: nil, captured: 0.03, force: true)
+        }
+        let barrier = DispatchSemaphore(value: 0)
+        recovered.queue.asyncAfter(deadline: .now() + 0.14) { barrier.signal() }
+        #expect(barrier.wait(timeout: .now() + 1) == .success)
+        #expect(!recovered.needsRestart && unexpectedRestart == 0)
+    }
+
+    @Test func refreshRequestWhileInterruptedTriggersImmediateRestart() throws {
+        let (c, _) = try capturer(quiet: 2)
+        defer { c.stop() }
+        c.interruptedRecoveryDelay = 10
+        let restarted = DispatchSemaphore(value: 0)
+        var reason = ""
+        c.onStreamStopped = { reason = $0; restarted.signal() }
+        let pb = try SecureFieldMaskTests.white()
+        c.queue.sync { c.process(pb, status: .suspended, displayTime: nil, captured: 0.02, force: true) }
+        #expect(!c.needsRestart)
+        c.requestFeedbackFrame(after: c.clock.now(), fallback: true)
+        #expect(restarted.wait(timeout: .now() + 1) == .success)
+        #expect(c.needsRestart && reason.contains("refresh"))
+    }
+
+    @Test func snapshotTimeoutUnblocksPendingAndRestartsSilentStream() throws {
+        let (c, box) = try capturer(quiet: 2, answer: false)
+        defer { c.stop() }
+        c.snapshotTimeout = 0.04
+        let restarted = DispatchSemaphore(value: 0)
+        c.onStreamStopped = { _ in restarted.signal() }
+        c.queue.sync { c.takeSnapshot() }
+        #expect(box.asked == 1 && c.snapshotPending)
+        let firstDone = DispatchSemaphore(value: 0)
+        c.queue.asyncAfter(deadline: .now() + 0.08) { firstDone.signal() }
+        #expect(firstDone.wait(timeout: .now() + 1) == .success)
+        #expect(!c.snapshotPending && !c.needsRestart)
+        // A second timed-out snapshot on a silent stream triggers stream restart.
+        c.queue.sync { c.takeSnapshot() }
+        #expect(restarted.wait(timeout: .now() + 1) == .success)
+        #expect(c.needsRestart)
+    }
+
+    @Test func feedbackHoldReportsPromptlyWhileHubWaits() throws {
+        let (c, _) = try capturer(quiet: 0.1)
+        defer { c.stop() }
+        c.holdReportAfter = 2.0
+        c.feedbackHoldReportAfter = 0.03
+        var reports: [SecureFieldMask.Hold?] = []
+        let reported = DispatchSemaphore(value: 0)
+        c.onHold = { why, _ in
+            reports.append(why)
+            if why != nil { reported.signal() }
+        }
+        c.secureFields = { _ in .hold(.webFieldUnknown) }
+        c.requestFeedbackFrame(after: c.clock.now(), fallback: true)
+        #expect(reported.wait(timeout: .now() + 1) == .success)
+        #expect(reports == [.webFieldUnknown])
+    }
+
+    @Test func inFlightNonFeedbackSnapshotDoesNotDropNewerFeedbackRequest() throws {
+        let (c, box) = try capturer(quiet: 1.5, answer: false)
+        defer { c.stop() }
+        let pb = try SecureFieldMaskTests.white()
+        let secondReady = DispatchSemaphore(value: 0)
+        c.snapshot = { _, done in
+            box.asked += 1
+            if box.asked == 1 {
+                box.pending = done
+            } else {
+                done(pb)
+                secondReady.signal()
+            }
+        }
+        c.queue.sync { c.quietTick() }
+        #expect(box.asked == 1 && c.snapshotPending)
+        let posted = c.clock.now() + 0.005
+        c.requestFeedbackFrame(after: posted)
+        drain(c)
+        // Finish the older quiet snapshot; pending feedback must immediately trigger a fresh snapshot.
+        box.pending?(pb)
+        #expect(secondReady.wait(timeout: .now() + 1) == .success)
+        drain(c)
+        #expect(box.asked >= 2 && box.frames.contains { ($0.captured ?? -1) > posted })
+    }
 }

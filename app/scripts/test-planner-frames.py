@@ -140,6 +140,47 @@ def point_cancel(binary):
                 assert ws.ping().wait(2)
 
 
+def privacy_and_restart_recovery(binary):
+    # 1. Stream restart hold clears ring and waits cleanly for the restarted frame.
+    with scripted(binary, "click 10 20", 'done "重启恢复完成"') as (ws, _, prompts, arrived, resume):
+        send(ws, "input.text.append", text="测试采集重启恢复")
+        assert arrived.wait(3)
+        resume.set()
+        envelope = receive(ws, "computer.commands")
+        cmd, = envelope["cmds"]
+        after = time.monotonic()
+        send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], ok=True, feedback_after=after)])
+        send(ws, "client.state", frames_held="capture_restarting", frames_held_since=after,
+             held=[], pointer=dict(x=10, y=10))
+        time.sleep(0.2)
+        send(ws, "client.state", held=[], pointer=dict(x=10, y=10))
+        send(ws, "media.frame.meta", seq=9, width=800, height=600, captured=after + 0.25)
+        ws.send(struct.pack(">BdI", 1, after + 0.25, 9) + b"RESTARTED_FRAME")
+        assert finish(ws) == "done" and len(prompts) == 2
+
+    # 2. If privacy recovery receives an older frame (captured < feedback_after),
+    # Hub must request media.frame.refresh and wait instead of failing immediately.
+    with scripted(binary, "click 10 20", 'done "隐私补帧完成"') as (ws, _, prompts, arrived, resume):
+        send(ws, "input.text.append", text="测试隐私恢复后补帧")
+        assert arrived.wait(3)
+        resume.set()
+        envelope = receive(ws, "computer.commands")
+        cmd, = envelope["cmds"]
+        after = time.monotonic() + 10.0
+        send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], ok=True, feedback_after=after)])
+        send(ws, "client.state", frames_held="frame held: the focused field in a web page could not be checked",
+             frames_held_since=after - 1.0, held=[], pointer=dict(x=10, y=10))
+        time.sleep(0.15)
+        send(ws, "client.state", held=[], pointer=dict(x=10, y=10))
+        # Older frame clears awaiting_fresh_frame but fails captured_after(after).
+        send(ws, "media.frame.meta", seq=9, width=800, height=600, captured=after - 0.5)
+        ws.send(struct.pack(">BdI", 1, after - 0.5, 9) + b"OLD_AFTER_PRIVACY")
+        receive(ws, "media.frame.refresh", reject=("computer.commands",))
+        send(ws, "media.frame.meta", seq=10, width=800, height=600, captured=after + 0.1)
+        ws.send(struct.pack(">BdI", 1, after + 0.1, 10) + b"FRESH_AFTER_PRIVACY")
+        assert finish(ws) == "done" and len(prompts) == 2
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--hub", type=Path, default=native["ROOT"] / "cpp/build/ecu-hub")
@@ -148,4 +189,5 @@ if __name__ == "__main__":
     own_dimensions(hub)
     confirmed_dispatch(hub)
     point_cancel(hub)
-    print("通过：规划帧绑定、同图心跳、移窗恢复、回执后新帧、独立尺寸、确认超时和停止后指针撤权。")
+    privacy_and_restart_recovery(hub)
+    print("通过：规划帧绑定、同图心跳、移窗恢复、回执后新帧、独立尺寸、确认超时、停止撤权和采集重启/隐私补帧恢复。")
