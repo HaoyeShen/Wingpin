@@ -403,7 +403,8 @@ std::string build_system_prompt(int width, int height, const std::string& mode,
         ss << "\n核对焦点后 type \"整段文本\"，勿重复追加。使用 cmd 组合键，press tab 切字段，press escape 取消。\n";
 #endif
         if (fill_only) {
-            ss << "只填写，禁用回车、换行、提交或发送。核对填入结果。\n";
+            if (native) ss << "只填写，禁用回车、换行、提交或发送。\n";
+            else ss << "只填写，禁用回车、换行、提交或发送。核对填入结果。\n";
         } else {
             ss << "仅填写不提交。搜索或提交须核对焦点和内容，单独 press return 或点确认按钮，二选一，不用换行代替。\n";
             if (!app_only || is_chromium_target(frame->target_app))
@@ -442,7 +443,7 @@ std::string build_system_prompt(int width, int height, const std::string& mode,
         if (mode == "dry-run") {
             ss << "仅模拟，只核对计划和回执，结束用 done \"模拟结果\"，不可声称已改变桌面。\n";
         } else {
-            ss << "回执 ok 表示操作已成功发出，并非执行失败。界面在加载（转圈/白屏/骨架屏/按钮置灰）或画面暂未变化时，先输出 wait 800 或 observe 等待加载，不重复提交、点击、回车、输入或打开。仅在回执明确未发送/被拒，或等待后新图确认无效时，才重新定位或换方法。\n"
+            ss << "回执 ok 表示操作已成功发出，并非执行失败。界面在加载（转圈/白屏/骨架屏/按钮置灰）或画面暂未变化时，先输出 observe 等待加载，不重复提交、点击、回车、输入或打开（正常操作行后切勿追加 wait）。仅在回执明确未发送/被拒，或等待后新图确认无效时，才重新定位或换方法。\n"
                << "最新图证实全部目标才单独 done \"简短结果\"（2–8字）。\n";
         }
         ss << "确需用户介入才单独 note \"障碍和需要的帮助\"，note 会暂停。say \"播报\" 按需使用。用用户的语言。\n";
@@ -1034,6 +1035,15 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
             }
         }
         payload["contents"] = std::move(contents);
+        if (!stream.omit_thinking && !stream.reconsidering &&
+            std::getenv("ECU_DISABLE_FAST_THINKING") == nullptr &&
+            (starts_with_ci(model, "gemini-2.5") || starts_with_ci(model, "gemini-3"))) {
+            Value gc = Value::object();
+            Value tc = Value::object();
+            tc["thinkingBudget"] = 0;
+            gc["thinkingConfig"] = std::move(tc);
+            payload["generationConfig"] = std::move(gc);
+        }
         std::map<std::string, std::string> headers = {
             {"content-type", "application/json"},
             {"x-goog-api-key", provider.api_key},
@@ -1043,7 +1053,7 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
         long st = 0;
         bool received_content = false;
         bool retried_stale_conn = false;
-        for (;;) {
+        for (int retry = 0; retry < 3; ++retry) {
             err.clear();
             stream_complete = false;
             line_buf.clear();
@@ -1109,6 +1119,13 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
                 stream.reset_session();
                 continue;
             }
+            if (st == 400 && retry < 2 && !received_content && !cancelled.load() &&
+                payload.contains("generationConfig") &&
+                (err.find("thinking") != std::string::npos || err.find("Thinking") != std::string::npos)) {
+                payload.as_object().erase("generationConfig");
+                stream.omit_thinking = true;
+                continue;
+            }
             stream.healthy = (st >= 200 && st < 300 && err.empty() && stream_complete);
             break;
         }
@@ -1127,17 +1144,26 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
     if (!stream.omit_temperature && !is_strict_temperature_model(model_name)) {
         payload["temperature"] = 0.0;
     }
-    // Only the exact, tested Chat Completions model. Keep high image detail
-    // and return to the model default if a safe refusal needs reconsideration.
-    if (provider.vendor == "openai" && model_name == "gpt-6-luna" &&
-        !stream.omit_reasoning_effort && !stream.reconsidering) {
-        payload["reasoning_effort"] = "none";
+    // Minimize unnecessary hidden reasoning on fast interactive turns while
+    // keeping automatic 400 fallback and full reasoning on reconsideration.
+    if (provider.vendor == "openai" && !stream.omit_reasoning_effort && !stream.reconsidering) {
+        if (model_name == "gpt-6-luna") {
+            payload["reasoning_effort"] = "none";
+        } else if (std::getenv("ECU_DISABLE_FAST_THINKING") == nullptr &&
+                   starts_with_ci(model_name, "gpt-5")) {
+            payload["reasoning_effort"] = "minimal";
+        }
     }
     if (deepseek && (model_name == "deepseek-flash" || starts_with_ci(model_name, "deepseek-v4")) &&
         !stream.omit_thinking && !stream.reconsidering) {
         Value th = Value::object();
         th["type"] = "disabled";
         payload["thinking"] = std::move(th);
+    }
+    if (provider.vendor == "qwen" && starts_with_ci(model_name, "qwen3") &&
+        !stream.omit_thinking && !stream.reconsidering &&
+        std::getenv("ECU_DISABLE_FAST_THINKING") == nullptr) {
+        payload["enable_thinking"] = false;
     }
     if (provider.vendor == "ollama") {
         payload["reasoning_effort"] = "none";
@@ -1332,6 +1358,11 @@ std::string stream_turn(TaskStream& stream, const ProviderSpec& provider,
             }
             if (deepseek && err.find("thinking") != std::string::npos && payload.contains("thinking")) {
                 payload.as_object().erase("thinking");
+                stream.omit_thinking = true;
+                adjusted = true;
+            }
+            if (provider.vendor == "qwen" && err.find("thinking") != std::string::npos && payload.contains("enable_thinking")) {
+                payload.as_object().erase("enable_thinking");
                 stream.omit_thinking = true;
                 adjusted = true;
             }

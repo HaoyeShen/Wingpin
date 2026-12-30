@@ -159,7 +159,73 @@ struct Window {
     DWORD thread;
     bool owned;
     RECT extent;
+    LONG_PTR exstyle;
+    bool opaque_occluder;
+    RECT opaque_rect;
 };
+
+bool compute_opaque_occluder_rect(HWND hwnd, const RECT& display, LONG_PTR exstyle, RECT& out_rect) {
+    out_rect = {};
+    if ((exstyle & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) != 0) return false;
+    RECT rgn_box{};
+    if (GetWindowRgnBox(hwnd, &rgn_box) != ERROR) return false;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) return false;
+    if (_wcsicmp(cls, L"ApplicationFrameWindow") == 0 ||
+        _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+        _wcsicmp(cls, L"Progman") == 0 ||
+        _wcsicmp(cls, L"WorkerW") == 0) {
+        return false;
+    }
+    const bool is_taskbar = _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+                            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+    RECT ext_bounds{};
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_bounds, sizeof(ext_bounds)))) {
+        return false;
+    }
+    RECT candidate{};
+    if (is_taskbar) {
+        if (!GetWindowRect(hwnd, &candidate)) return false;
+    } else {
+        const int inset = IsZoomed(hwnd) ? 0 : 2;
+        candidate = {ext_bounds.left + inset, ext_bounds.top + inset,
+                     ext_bounds.right - inset, ext_bounds.bottom - inset};
+    }
+    RECT clipped{};
+    if (!IntersectRect(&clipped, &candidate, &display)) return false;
+    if (clipped.right - clipped.left < 16 || clipped.bottom - clipped.top < 16) return false;
+    out_rect = clipped;
+    return true;
+}
+
+bool rect_covered_by_union(const RECT& target, const std::vector<RECT>& occluders) {
+    if (target.right <= target.left || target.bottom <= target.top) return true;
+    std::vector<RECT> remaining{target};
+    std::vector<RECT> next;
+    for (const auto& cov : occluders) {
+        next.clear();
+        for (const auto& r : remaining) {
+            RECT inter{};
+            if (!IntersectRect(&inter, &r, &cov)) {
+                next.push_back(r);
+                continue;
+            }
+            if (inter.top > r.top) next.push_back({r.left, r.top, r.right, inter.top});
+            if (inter.bottom < r.bottom) next.push_back({r.left, inter.bottom, r.right, r.bottom});
+            if (inter.left > r.left) next.push_back({r.left, inter.top, inter.left, inter.bottom});
+            if (inter.right < r.right) next.push_back({inter.right, inter.top, r.right, inter.bottom});
+        }
+        remaining.swap(next);
+        if (remaining.empty()) return true;
+        if (remaining.size() > 64) return false;
+    }
+    return remaining.empty();
+}
+
+bool occlusion_cull_enabled() {
+    wchar_t value[2]{};
+    return !(GetEnvironmentVariableW(L"WPIN_DISABLE_OCCLUSION_CULL", value, 2) == 1 && value[0] == L'1');
+}
 
 enum class WindowChange { none, members, identity, geometry };
 
@@ -182,10 +248,12 @@ WindowChange window_change(const std::vector<Window>& first, const std::vector<W
         const auto& b = *ordered_second[i];
         if (a.identity.hwnd != b.identity.hwnd || (i && a.identity.hwnd == ordered_first[i - 1]->identity.hwnd))
             return WindowChange::members;
-        if (a.identity.pid != b.identity.pid || a.thread != b.thread || a.owned != b.owned) {
+        if (a.identity.pid != b.identity.pid || a.thread != b.thread || a.owned != b.owned ||
+            a.exstyle != b.exstyle || a.opaque_occluder != b.opaque_occluder) {
             change = WindowChange::identity;
         } else if (change == WindowChange::none &&
-                   (!EqualRect(&a.identity.bounds, &b.identity.bounds) || !EqualRect(&a.extent, &b.extent))) {
+                   (!EqualRect(&a.identity.bounds, &b.identity.bounds) || !EqualRect(&a.extent, &b.extent) ||
+                    !EqualRect(&a.opaque_rect, &b.opaque_rect))) {
             change = WindowChange::geometry;
         }
     }
@@ -269,9 +337,9 @@ BOOL CALLBACK collect_window(HWND hwnd, LPARAM lp) {
     if (!thread || !pid || !GetWindowRect(hwnd, &bounds)) return IsWindow(hwnd) ? FALSE : TRUE;
     if (bounds.left >= bounds.right || bounds.top >= bounds.bottom) return TRUE;
     const bool owned = pid == scan.own_pid;
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (owned && !scan.decorative_overlays.empty() &&
         std::find(scan.decorative_overlays.begin(), scan.decorative_overlays.end(), hwnd) != scan.decorative_overlays.end()) {
-        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         constexpr LONG_PTR kRequired = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
         if ((ex & kRequired) == kRequired) return TRUE;
     }
@@ -284,7 +352,9 @@ BOOL CALLBACK collect_window(HWND hwnd, LPARAM lp) {
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)))) return IsWindow(hwnd) ? FALSE : TRUE;
     if (cloaked) return TRUE;
     if (scan.windows.size() >= window_limit) return FALSE;
-    scan.windows.push_back({{hwnd, pid, bounds}, thread, owned, extent});
+    RECT opaque_rect{};
+    const bool opaque_occluder = !owned && compute_opaque_occluder_rect(hwnd, scan.display, ex, opaque_rect);
+    scan.windows.push_back({{hwnd, pid, bounds}, thread, owned, extent, ex, opaque_occluder, opaque_rect});
     return TRUE;
 }
 
@@ -313,32 +383,50 @@ void log_mask_failure_once(const char* stage, HWND hwnd, const std::string& deta
     std::fflush(stderr);
 }
 
-bool gather_masks(const RECT& display, const std::vector<Window>& windows, std::vector<RECT>& out,
-                  std::atomic<uint32_t>* window_index_for_test, std::string& out_detail, HWND* out_failed_hwnd) {
+bool gather_masks(const RECT& display, const std::vector<Window>& windows, const WindowOrder* z_order,
+                  std::vector<RECT>& out, std::atomic<uint32_t>* window_index_for_test,
+                  std::string& out_detail, HWND* out_failed_hwnd) {
     out.clear();
     out_detail.clear();
     if (out_failed_hwnd) *out_failed_hwnd = nullptr;
     std::vector<MaskRect> local;
     std::string detail;
     uint32_t window_index = 0;
-    for (const auto& window : windows) {
+    const bool use_cull = z_order && z_order->size() == windows.size() && occlusion_cull_enabled();
+    std::vector<RECT> occluders;
+    if (use_cull) occluders.reserve(8);
+    const size_t count = use_cull ? z_order->size() : windows.size();
+    for (size_t i = 0; i < count; ++i) {
+        const auto& window = use_cull ? *(*z_order)[i] : windows[i];
         if (window_index_for_test) window_index_for_test->store(++window_index, std::memory_order_relaxed);
         if (window.owned) {
             out.push_back(window.extent);
         } else {
-            if (!find_password_masks(window.identity.hwnd, local, detail)) {
-                out_detail = detail;
-                if (out_failed_hwnd) *out_failed_hwnd = window.identity.hwnd;
-                return false;
+            bool fully_occluded = false;
+            if (use_cull && !occluders.empty()) {
+                RECT visible{};
+                if (IntersectRect(&visible, &window.identity.bounds, &display)) {
+                    fully_occluded = rect_covered_by_union(visible, occluders);
+                }
             }
-            for (auto mask : local) {
-                if (mask.w <= 0 || mask.h <= 0) {
-                    out_detail = "invalid_mask_rect";
+            if (!fully_occluded) {
+                if (!find_password_masks(window.identity.hwnd, local, detail)) {
+                    out_detail = detail;
                     if (out_failed_hwnd) *out_failed_hwnd = window.identity.hwnd;
                     return false;
                 }
-                const auto clipped = bounded_mask(display, window.identity.bounds, mask, 4);
-                if (!IsRectEmpty(&clipped)) out.push_back(clipped);
+                for (auto mask : local) {
+                    if (mask.w <= 0 || mask.h <= 0) {
+                        out_detail = "invalid_mask_rect";
+                        if (out_failed_hwnd) *out_failed_hwnd = window.identity.hwnd;
+                        return false;
+                    }
+                    const auto clipped = bounded_mask(display, window.identity.bounds, mask, 4);
+                    if (!IsRectEmpty(&clipped)) out.push_back(clipped);
+                }
+            }
+            if (use_cull && window.opaque_occluder) {
+                occluders.push_back(window.opaque_rect);
             }
         }
         if (out.size() > mask_limit) {
@@ -527,6 +615,8 @@ struct DxgiCapture {
     int height = 0;
     bool has_frame = false;
     bool failed_permanently = false;
+    int consecutive_failures = 0;
+    int slow_frames = 0;
     std::vector<uint8_t> raw;
     std::vector<uint8_t> work;
 
@@ -544,6 +634,13 @@ struct DxgiCapture {
         if (!work.empty()) SecureZeroMemory(work.data(), work.size());
         raw.clear();
         work.clear();
+    }
+
+    void reset_for_new_target() {
+        clear();
+        failed_permanently = false;
+        consecutive_failures = 0;
+        slow_frames = 0;
     }
 
     ~DxgiCapture() { clear(); }
@@ -583,8 +680,13 @@ struct DxgiCapture {
                                      nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx))) {
             return false;
         }
-        if (FAILED(out1->DuplicateOutput(dev.Get(), &dup))) {
+        const HRESULT dup_hr = out1->DuplicateOutput(dev.Get(), &dup);
+        if (FAILED(dup_hr)) {
             clear();
+            if (dup_hr == DXGI_ERROR_UNSUPPORTED || dup_hr == E_INVALIDARG ||
+                dup_hr == E_ACCESSDENIED || ++consecutive_failures >= 2) {
+                failed_permanently = true;
+            }
             return false;
         }
         DXGI_OUTDUPL_DESC dd{};
@@ -594,89 +696,116 @@ struct DxgiCapture {
         if (dd.Rotation != DXGI_MODE_ROTATION_IDENTITY ||
             static_cast<int>(dd.ModeDesc.Width) != w || static_cast<int>(dd.ModeDesc.Height) != h) {
             clear();
+            failed_permanently = true;
             return false;
         }
         bound_monitor = mon;
         bound_rect = display;
         width = w;
         height = h;
+        consecutive_failures = 0;
         return true;
     }
 
     bool copy(HMONITOR mon, const RECT& display, double& captured_s, uint8_t*& out_pixels) {
         out_pixels = nullptr;
-        if (disabled_by_env()) return false;
+        if (disabled_by_env() || failed_permanently) return false;
         const int w = display.right - display.left;
         const int h = display.bottom - display.top;
         if (w <= 0 || h <= 0) return false;
+        const auto copy_started = capture_detail::Clock::now();
         if (!dup || bound_monitor != mon || !EqualRect(&bound_rect, &display)) {
             if (!init(mon, display)) return false;
         }
-        DXGI_OUTDUPL_FRAME_INFO fi{};
-        Microsoft::WRL::ComPtr<IDXGIResource> res;
-        captured_s = capture_detail::seconds(capture_detail::Clock::now());
-        HRESULT hr = dup->AcquireNextFrame(0, &fi, &res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            if (has_frame && raw.size() == static_cast<size_t>(w) * h * 4) {
-                out_pixels = raw.data();
-                return true;
-            }
+        for (int dx_try = 0; dx_try < 2; ++dx_try) {
+            DXGI_OUTDUPL_FRAME_INFO fi{};
+            Microsoft::WRL::ComPtr<IDXGIResource> res;
             captured_s = capture_detail::seconds(capture_detail::Clock::now());
-            hr = dup->AcquireNextFrame(16, &fi, &res);
-            if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
-        }
-        if (FAILED(hr)) {
-            clear();
-            return false;
-        }
-        struct FrameGuard {
-            IDXGIOutputDuplication* d;
-            ~FrameGuard() { if (d) d->ReleaseFrame(); }
-        } guard{dup.Get()};
-        if (fi.LastPresentTime.QuadPart == 0 && !has_frame) return false;
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
-        if (FAILED(res.As(&tex))) { clear(); return false; }
-        D3D11_TEXTURE2D_DESC td{};
-        tex->GetDesc(&td);
-        if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
-            static_cast<int>(td.Width) != w || static_cast<int>(td.Height) != h) {
-            clear();
-            return false;
-        }
-        if (!staging) {
-            D3D11_TEXTURE2D_DESC sd = td;
-            sd.Usage = D3D11_USAGE_STAGING;
-            sd.BindFlags = 0;
-            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            sd.MiscFlags = 0;
-            if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) {
+            HRESULT hr = dup->AcquireNextFrame(dx_try == 0 ? 0 : 16, &fi, &res);
+            if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+                if (has_frame && raw.size() == static_cast<size_t>(w) * h * 4) {
+                    out_pixels = raw.data();
+                    return true;
+                }
+                if (dx_try == 0) {
+                    captured_s = capture_detail::seconds(capture_detail::Clock::now());
+                    hr = dup->AcquireNextFrame(16, &fi, &res);
+                }
+                if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+            }
+            if (FAILED(hr)) {
+                clear();
+                if (++consecutive_failures >= 2) failed_permanently = true;
+                return false;
+            }
+            struct FrameGuard {
+                IDXGIOutputDuplication* d;
+                ~FrameGuard() { if (d) d->ReleaseFrame(); }
+            } guard{dup.Get()};
+            if (fi.LastPresentTime.QuadPart == 0 && !has_frame) {
+                if (dx_try == 0) continue;
+                return false;
+            }
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+            if (FAILED(res.As(&tex))) { clear(); return false; }
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+                static_cast<int>(td.Width) != w || static_cast<int>(td.Height) != h) {
+                clear();
+                failed_permanently = true;
+                return false;
+            }
+            if (!staging) {
+                D3D11_TEXTURE2D_DESC sd = td;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.BindFlags = 0;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                sd.MiscFlags = 0;
+                if (FAILED(dev->CreateTexture2D(&sd, nullptr, &staging))) {
+                    clear();
+                    return false;
+                }
+            }
+            ctx->CopyResource(staging.Get(), tex.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
                 clear();
                 return false;
             }
-        }
-        ctx->CopyResource(staging.Get(), tex.Get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-            clear();
-            return false;
-        }
-        const size_t row_bytes = static_cast<size_t>(w) * 4;
-        const size_t total_bytes = row_bytes * h;
-        raw.resize(total_bytes);
-        if (mapped.RowPitch == row_bytes) {
-            std::memcpy(raw.data(), mapped.pData, total_bytes);
-        } else {
-            const auto* src = static_cast<const uint8_t*>(mapped.pData);
-            auto* dst = raw.data();
-            for (int y = 0; y < h; ++y) {
-                std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
-                            src + static_cast<size_t>(y) * mapped.RowPitch, row_bytes);
+            const size_t row_bytes = static_cast<size_t>(w) * 4;
+            const size_t total_bytes = row_bytes * h;
+            raw.resize(total_bytes);
+            if (mapped.RowPitch == row_bytes) {
+                std::memcpy(raw.data(), mapped.pData, total_bytes);
+            } else {
+                const auto* src = static_cast<const uint8_t*>(mapped.pData);
+                auto* dst = raw.data();
+                for (int y = 0; y < h; ++y) {
+                    std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
+                                src + static_cast<size_t>(y) * mapped.RowPitch, row_bytes);
+                }
             }
+            ctx->Unmap(staging.Get(), 0);
+            const bool was_warm = has_frame;
+            has_frame = true;
+            consecutive_failures = 0;
+            out_pixels = raw.data();
+            const double copy_ms = capture_detail::elapsed_ms(copy_started);
+            if ((was_warm && copy_ms > 120.0) || (!was_warm && copy_ms > 300.0)) {
+                if (++slow_frames >= 1 && was_warm) {
+                    // DXGI is stalling behind GPU composition (e.g. Chrome on iGPU);
+                    // return this already-copied frame and fall back to faster GDI next frame.
+                    failed_permanently = true;
+                } else if (slow_frames >= 2) {
+                    failed_permanently = true;
+                }
+            } else {
+                slow_frames = 0;
+            }
+            return true;
         }
-        ctx->Unmap(staging.Get(), 0);
-        has_frame = true;
-        out_pixels = raw.data();
-        return true;
+        return false;
     }
 };
 
@@ -713,7 +842,7 @@ bool SingleDisplayCapturer::set_target(HMONITOR monitor) {
     impl_->target = monitor;
     impl_->bound = std::move(current);
     impl_->desktop = desktop;
-    impl_->dxgi.failed_permanently = false;
+    impl_->dxgi.reset_for_new_target();
     uia_guard::set_multi_window_mode(true);
     return true;
 }
@@ -863,10 +992,13 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
         }
         record_stage("collect_initial_windows");
         if (!collect(display, initial, overlays)) return hold("display_window_enumeration_failed");
+        WindowOrder initial_order;
+        const bool have_initial_order = collect_z_order(initial, initial_order);
         record_stage("scan_pre_capture_masks");
         std::string mask_err;
         HWND failed_hwnd = nullptr;
-        if (!gather_masks(display, initial, masks, window_index_for_test, mask_err, &failed_hwnd)) {
+        if (!gather_masks(display, initial, have_initial_order ? &initial_order : nullptr, masks,
+                          window_index_for_test, mask_err, &failed_hwnd)) {
             if (is_transient_mask_error(mask_err) || (failed_hwnd && !IsWindow(failed_hwnd))) {
                 race_reason = "display_window_masks_changed";
             } else {
@@ -904,7 +1036,8 @@ bool SingleDisplayCapturer::capture_frame(CapturedFrame& out, bool encode_jpeg, 
                     if (const auto* reason = target_failure(checked)) return hold(reason);
                     if (!EqualRect(&display, &checked)) return hold("display_monitor_geometry_changed");
                     record_stage("scan_post_capture_masks");
-                    if (!gather_masks(display, observed, observed_masks, window_index_for_test, mask_err, &failed_hwnd)) {
+                    if (!gather_masks(display, observed, input_order_confirmed ? &observed_order : nullptr,
+                                      observed_masks, window_index_for_test, mask_err, &failed_hwnd)) {
                         if (is_transient_mask_error(mask_err) || (failed_hwnd && !IsWindow(failed_hwnd))) {
                             race_reason = "display_window_masks_changed";
                         } else {
