@@ -322,7 +322,12 @@ std::optional<ecu::json::Value> Hub::Session::wait_reply(const std::string& id, 
 
 void Hub::Session::cancel_waits_locked() {
     reply.reset();
-    for (auto& [_, slot] : pending) slot->cancelled = true;
+    for (auto& [_, slot] : pending) {
+        // Never discard an already-received command receipt when a privacy hold
+        // arrives immediately behind it on the same WebSocket stream; still
+        // cancel all in-flight commands, confirmations, and AX queries.
+        if (!slot->ready || slot->input_mode.empty()) slot->cancelled = true;
+    }
     pending.clear();
     state_cv.notify_all();
 }
@@ -422,6 +427,8 @@ void Hub::Session::update_privacy_locked(const ecu::json::Value& state) {
     live_verified_seq = 0;
     capture_cost_seq = 0;
     capture_cost_ms = 0;
+    capture_cost_peak_ms = 0;
+    capture_cost_peak_at = {};
     live_density = -1;
 #endif
     meta_display.clear();
@@ -882,7 +889,7 @@ void Hub::handle_ws_client(Socket fd) {
 
                 ecu::json::Value rdata = ecu::json::Value::object();
                 rdata["session"] = session->session_id;
-                rdata["brain"] = "ex_c_use_cpp/1.3.26.2";
+                rdata["brain"] = "ex_c_use_cpp/1.3.26.3";
                 rdata["provider"] = cfg_.provider;
                 if (session->automatic_input) rdata["automatic_input"] = true;
                 rdata["decider"] = "local:";
@@ -1140,12 +1147,28 @@ void Hub::handle_ws_text(const std::shared_ptr<Session>& s, std::string_view tex
         std::unique_lock<std::mutex> lock(s->state_mu);
         if (!s->frames_held.empty()) return;
 #ifdef _WIN32
-        // Associate a bounded cost only with this exact frame. Never retain
-        // a previous window's slow path for an ordinary, fast capture.
+        // Associate a bounded cost with this frame and retain a short-lived
+        // peak within the same hold_generation so fluctuating slow UIA scans
+        // (e.g. Chrome/Word 1730 ms -> 1040 ms -> 1800 ms) do not drop below budget.
         const auto* cost = data->get("capture_cost_ms");
+        const auto now_cost = std::chrono::steady_clock::now();
         s->capture_cost_seq = seq;
         s->capture_cost_ms = cost && cost->is_int() && cost->as_int() >= 600 && cost->as_int() <= 5000
             ? static_cast<int>(cost->as_int()) : 0;
+        if (s->capture_cost_ms >= 600) {
+            if (s->capture_cost_peak_ms <= 0 ||
+                now_cost - s->capture_cost_peak_at > std::chrono::seconds(15) ||
+                s->capture_cost_ms >= s->capture_cost_peak_ms) {
+                s->capture_cost_peak_ms = s->capture_cost_ms;
+                s->capture_cost_peak_at = now_cost;
+            } else {
+                s->capture_cost_peak_at = now_cost;
+            }
+        } else if (s->capture_cost_peak_ms > 0 &&
+                   now_cost - s->capture_cost_peak_at > std::chrono::seconds(15)) {
+            s->capture_cost_peak_ms = 0;
+            s->capture_cost_peak_at = {};
+        }
         const auto* verified = data->get("window_privacy_verified");
         s->live_verified_seq = verified && verified->is_bool() && verified->as_bool() ? seq : 0;
         const auto* sparse = data->get("live_sparse");
@@ -1689,6 +1712,8 @@ void Hub::stop_session(const std::shared_ptr<Session>& s) {
         ++s->hold_generation;
         s->capture_cost_seq = 0;
         s->capture_cost_ms = 0;
+        s->capture_cost_peak_ms = 0;
+        s->capture_cost_peak_at = {};
         s->ring.clear();
         s->meta_dims.clear();
         s->meta_display.clear();
@@ -2746,12 +2771,24 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
         return f.width > 0 && f.height > 0 && !f.raw_jpeg.empty() &&
                (!after_seq || f.seq > *after_seq) && f.captured_after(captured_after);
     };
+#ifdef _WIN32
+    int slow_ms = 0;
+    const auto compute_slow_ms_locked = [&] {
+        if (!plan || !after_seq || s->ring.empty() || s->ring.back().hold_generation != s->hold_generation)
+            return 0;
+        int effective_cost = 0;
+        if (s->ring.back().seq == s->capture_cost_seq) effective_cost = s->capture_cost_ms;
+        if (s->capture_cost_peak_ms >= 600 &&
+            steady_clock::now() - s->capture_cost_peak_at <= seconds(15)) {
+            effective_cost = std::max(effective_cost, s->capture_cost_peak_ms);
+        }
+        return slow_capture_budget_ms(effective_cost);
+    };
+#endif
     if (wait_for_frame && !ready() && !s->privacy_blocked_locked()) {
 #ifdef _WIN32
         const auto started = steady_clock::now();
-        const int slow_ms = plan && after_seq && !s->ring.empty() &&
-            s->ring.back().seq == s->capture_cost_seq && s->ring.back().hold_generation == s->hold_generation
-            ? slow_capture_budget_ms(s->capture_cost_ms) : 0;
+        slow_ms = compute_slow_ms_locked();
 #endif
         const auto pre_refresh_ms = (after_seq || captured_after >= 0) ? milliseconds(15) : milliseconds(80);
         s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + pre_refresh_ms), [&] {
@@ -2781,15 +2818,27 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
             }
         }
 #ifdef _WIN32
-        // An idle Word document can exceed the normal refresh budget even
-        // before the first command. Keep the same sequence and capture fence.
-        // Never repeat an input, extend the task deadline or wait through a hold.
+        // An idle Word or Chrome document can exceed the normal refresh budget.
+        // Keep the same sequence and capture fence. Never repeat an input,
+        // extend the task deadline, or wait through a hold.
+        slow_ms = std::max(slow_ms, compute_slow_ms_locked());
         const auto slow_end = std::min(deadline, started + milliseconds(slow_ms));
         if (slow_ms && !ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < slow_end) {
             if (plan->timing) ++plan->timing->slow_waits;
-            s->state_cv.wait_until(lock, slow_end, [&] {
+            const auto mid = steady_clock::now() + (slow_end - steady_clock::now()) / 2;
+            s->state_cv.wait_until(lock, mid, [&] {
                 return ready() || s->privacy_blocked_locked() || stopped();
             });
+            if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < slow_end) {
+                lock.unlock();
+                s->send_envelope("media.frame.refresh", json::Value::object());
+                lock.lock();
+                if (!ready() && !s->privacy_blocked_locked() && !stopped() && steady_clock::now() < slow_end) {
+                    s->state_cv.wait_until(lock, slow_end, [&] {
+                        return ready() || s->privacy_blocked_locked() || stopped();
+                    });
+                }
+            }
         }
 #endif
     }
@@ -2816,8 +2865,15 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
             lock.unlock();
             s->send_envelope("media.frame.refresh", json::Value::object());
             lock.lock();
+            const int resume_ms = std::max(after_app_launch ? 1800 : 900,
+#ifdef _WIN32
+                                           slow_ms
+#else
+                                           0
+#endif
+            );
             if (!s->privacy_blocked_locked() && !ready() && !stopped() && steady_clock::now() < deadline) {
-                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(900)), [&] {
+                s->state_cv.wait_until(lock, std::min(deadline, steady_clock::now() + milliseconds(resume_ms)), [&] {
                     return ready() || s->privacy_blocked_locked() || stopped();
                 });
             }
@@ -2833,10 +2889,20 @@ std::optional<ecu::planner::FrameSnapshot> Hub::observe_snapshot(
     if (!ready()) {
         std::cerr << "ecu-hub observe timed out: after_app_launch=" << (after_app_launch ? 1 : 0)
                   << " privacy_blocked=" << (s->privacy_blocked_locked() ? 1 : 0)
+                  << " awaiting_fresh=" << (s->awaiting_fresh_frame ? 1 : 0)
+                  << " hold_gen=" << s->hold_generation
                   << " mode=" << s->capture_mode
                   << " ring_empty=" << (s->ring.empty() ? 1 : 0)
                   << " newest_seq=" << (s->ring.empty() ? 0 : s->ring.back().seq)
-                  << " after_seq=" << (after_seq ? *after_seq : 0) << "\n" << std::flush;
+                  << " after_seq=" << (after_seq ? *after_seq : 0)
+                  << " newest_captured=" << (s->ring.empty() ? -1.0 : s->ring.back().captured)
+                  << " captured_after=" << captured_after
+#ifdef _WIN32
+                  << " slow_ms=" << slow_ms
+                  << " capture_cost_ms=" << s->capture_cost_ms
+                  << " capture_cost_peak_ms=" << s->capture_cost_peak_ms
+#endif
+                  << "\n" << std::flush;
         return fail("没有收到操作后的新画面，已停止任务以避免重复操作。");
     }
     if (plan) {
@@ -3087,10 +3153,11 @@ int64_t Hub::start_task_on_session(const std::shared_ptr<Session>& s,
                 // a 300 ms inline feedback wait is guaranteed to time out and
                 // emit a redundant refresh right before observe_snapshot waits
                 // cleanly with the exact same after_seq/captured_after fence.
+                const bool slow_now = (s->ring.back().seq == s->capture_cost_seq && s->capture_cost_ms >= 600) ||
+                    (s->capture_cost_peak_ms >= 600 &&
+                     std::chrono::steady_clock::now() - s->capture_cost_peak_at <= std::chrono::seconds(15));
                 skip_slow_inline_fb = screen_scope && !browser_guard &&
-                    !s->ring.empty() && s->ring.back().seq == s->capture_cost_seq &&
-                    s->ring.back().hold_generation == s->hold_generation &&
-                    s->capture_cost_ms >= 600;
+                    !s->ring.empty() && s->ring.back().hold_generation == s->hold_generation && slow_now;
             }
             const int feedback_budget_ms = (feedback && !skip_slow_inline_fb) ? (screen_scope ? 300 : 120) : 0;
             auto res = dispatch_lines(s, one, std::nullopt, needs_table ? expected_table : "", nullptr, 60,

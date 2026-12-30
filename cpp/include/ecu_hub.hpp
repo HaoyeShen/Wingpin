@@ -140,6 +140,8 @@ private:
         uint64_t live_verified_seq = 0;
         uint64_t capture_cost_seq = 0;
         int capture_cost_ms = 0;
+        int capture_cost_peak_ms = 0;
+        std::chrono::steady_clock::time_point capture_cost_peak_at{};
         int live_density = -1;
         double live_after_action = 0;
 #endif

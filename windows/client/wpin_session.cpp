@@ -168,6 +168,7 @@ struct ClientSession::Impl {
     std::atomic_bool stop_pending{false};
     std::atomic_bool display_frame_held{true};
     int transient_hold_streak = 0;
+    std::chrono::steady_clock::time_point transient_hold_since{};
     uint64_t display_capture_attempts = 0;
     uint64_t display_capture_completions = 0;
     std::string display_capture_last_transient;
@@ -702,16 +703,20 @@ struct ClientSession::Impl {
                 std::lock_guard lock(mu);
                 display_capture_last_transient = reason;
             }
-            if (transient_race && transient_hold_streak < 48) {
-                ++transient_hold_streak;
-                if (transient_hold_streak == 1 || transient_hold_streak == 10 || transient_hold_streak == 25 ||
-                    transient_hold_streak == 48) {
-                    std::fprintf(stderr, "wpin display transient race streak=%d reason=%s\n",
-                                 transient_hold_streak, reason.c_str());
-                    std::fflush(stderr);
+            if (transient_race) {
+                if (transient_hold_streak == 0) transient_hold_since = t1;
+                const auto transient_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    t1 - transient_hold_since).count();
+                if (transient_hold_streak < 24 && transient_elapsed_ms < 1200) {
+                    ++transient_hold_streak;
+                    if (transient_hold_streak == 1 || transient_hold_streak == 10 || transient_hold_streak == 24) {
+                        std::fprintf(stderr, "wpin display transient race streak=%d elapsed_ms=%lld reason=%s\n",
+                                     transient_hold_streak, static_cast<long long>(transient_elapsed_ms), reason.c_str());
+                        std::fflush(stderr);
+                    }
+                    if (force) pending_forced_frame.store(true);
+                    return FrameResult::unavailable;
                 }
-                if (force) pending_forced_frame.store(true);
-                return FrameResult::unavailable;
             }
             if (display && !display_frame_held.exchange(true)) executor.release_all_held();
             std::fprintf(stderr, "wpin capture held reason=%s streak=%d\n",
@@ -739,6 +744,7 @@ struct ClientSession::Impl {
             return FrameResult::unavailable;
         }
         transient_hold_streak = 0;
+        transient_hold_since = {};
         const bool display_input_blocked = display && f.visible_windows.empty();
         const bool display_gate_changed = display && display_frame_held.exchange(display_input_blocked) != display_input_blocked;
         if (display_input_blocked && display_gate_changed) executor.release_all_held();
@@ -1721,10 +1727,11 @@ bool ClientSession::start_scope(HWND target, HMONITOR monitor, const SessionConf
                     impl_->prior_capture_periodic = !refresh && !retry_due;
                 }
                 const auto elapsed = capture_finished - capture_started;
-                // On slow windows (Chrome/Word), avoid immediately re-entering a
-                // 33 ms periodic capture loop that starves media.frame.refresh.
-                const auto backoff = (!display && elapsed > capture_interval)
-                    ? std::min<Clock::duration>(elapsed, std::chrono::milliseconds(250))
+                // On slow windows or slow full-screen UIA scans (Chrome/Word),
+                // avoid immediately re-entering a 33 ms periodic capture loop
+                // that starves post-action media.frame.refresh.
+                const auto backoff = (elapsed > capture_interval)
+                    ? std::min<Clock::duration>(elapsed, std::chrono::milliseconds(display ? 350 : 250))
                     : capture_interval;
                 next_capture = capture_finished + backoff;
                 if (capture == Impl::FrameResult::changed) {
@@ -1868,6 +1875,7 @@ void ClientSession::stop() {
     impl_->hub_port = 0;
     impl_->last_controls = {};
     impl_->transient_hold_streak = 0;
+    impl_->transient_hold_since = {};
     impl_->display_capture_attempts = impl_->display_capture_completions = 0;
     impl_->display_capture_last_transient.clear();
     impl_->pending_forced_frame.store(false);
