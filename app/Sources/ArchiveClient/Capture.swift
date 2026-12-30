@@ -986,7 +986,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
             if Self.coversFeedbackRefresh(pending: self.feedbackStart, now: now, fallback: fallback) { return }
-            let displayTick = self.gameMode ? 0.009 : 0.020
+            let displayTick = self.gameMode ? 0.009 : 0.014
             let delay = max(0, displayTick - (now - posted))
             self.feedbackTicket &+= 1
             let ticket = self.feedbackTicket
